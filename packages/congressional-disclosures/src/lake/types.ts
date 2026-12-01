@@ -117,6 +117,8 @@ export interface PoliticalTradeEventRow {
 export interface PoliticalFilingRows {
   filing: PoliticalFilingRow;
   trades: PoliticalTradeRow[];
+  /** Diagnostic notes for rows whose dates were nulled or rejected during normalization. */
+  dropped?: string[];
 }
 
 export interface PoliticalLakeSnapshot {

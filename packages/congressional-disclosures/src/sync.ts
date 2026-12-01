@@ -364,7 +364,10 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
     if (!options.dryRun) await options.repository.replaceFilings([identifyFilingRows(rows, options.resolver)], runId);
     processed += 1;
     rows.filing.extractionStatus === "ok" ? succeeded += 1 : failed += 1;
-    options.onProgress?.({ stage: "commit", chamber: rows.filing.chamber, docId: rows.filing.docId, message: rows.filing.extractionStatus });
+    const detail = rows.dropped && rows.dropped.length > 0
+      ? `${rows.filing.extractionStatus} (${rows.dropped.length} sanitized: ${rows.dropped.join("; ")})`
+      : rows.filing.extractionStatus;
+    options.onProgress?.({ stage: "commit", chamber: rows.filing.chamber, docId: rows.filing.docId, message: detail });
   };
 
   try {

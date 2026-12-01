@@ -69,11 +69,17 @@ function rowSignature(row: Record<string, unknown>): string {
   return JSON.stringify(ptrRowSignatureFields(row));
 }
 
+function amendedReportDateKey(result: PtrDocumentResult): string | null {
+  if (isIsoCalendarDate(result.amendedReportDateIso)) return result.amendedReportDateIso;
+  return text(result.amendedReportDate);
+}
+
 /** Order-sensitive signature of a read; a failed read has none. */
 export function ptrDocumentSignature(result: PtrDocumentResult): string | null {
   if (result.error) return null;
   return JSON.stringify({
     empty: result.rows.length === 0 && Boolean(result.noTransactionsStatement),
+    amendedReportDate: amendedReportDateKey(result),
     rows: result.rows.map(rowSignature),
     nonTransactionRows: [...result.nonTransactionRows].sort((a, b) => a - b),
     continuationRows: [...result.continuationRows].sort((a, b) => a - b),
@@ -154,14 +160,19 @@ function voteWindow(
   const continuationRows = sharedRows(usable, (read) => read.continuationRows);
   const coverage = ocrCoverageError({ sourceId: id, window, rows, nonTransactionRows, continuationRows });
   if (coverage) return { error: coverage };
+  const amendedCounts = countValues(usable.map((read) => JSON.stringify(amendedReportDateKey(read))));
+  const sharedAmended = [...amendedCounts.entries()].filter(([, count]) => count >= 2);
+  if (sharedAmended.length !== 1) return { error: "reads disagreed on amendedReportDate" };
+  const agreedAmendedKey = JSON.parse(sharedAmended[0]![0]) as string | null;
+  const amendedSource = usable.find((read) => amendedReportDateKey(read) === agreedAmendedKey) ?? usable[0]!;
   return {
     result: {
       sourceId: id,
       rows,
       noTransactionsStatement:
         rows.length === 0 ? usable.find((read) => read.rows.length === 0)?.noTransactionsStatement ?? null : null,
-      amendedReportDate: usable[0]!.amendedReportDate,
-      amendedReportDateIso: usable[0]!.amendedReportDateIso,
+      amendedReportDate: amendedSource.amendedReportDate,
+      amendedReportDateIso: amendedSource.amendedReportDateIso,
       nonTransactionRows,
       continuationRows,
       invalidRowIndexes: rows.flatMap((row, index) => (isValidPtrRow(row) ? [] : [index])),

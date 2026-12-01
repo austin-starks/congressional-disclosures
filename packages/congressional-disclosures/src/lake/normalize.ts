@@ -148,7 +148,15 @@ function extractedTrade(
   };
 }
 
-function extractedTrades(result: PtrDocumentResult, toTrade: (row: Record<string, unknown>, index: number) => PoliticalTradeRow, now: Date): { trades: PoliticalTradeRow[] } | { failureReason: string } {
+function sanitizationNote(dropped: readonly string[]): string | null {
+  return dropped.length > 0 ? `sanitized: ${dropped.join("; ")}` : null;
+}
+
+function extractedTrades(
+  result: PtrDocumentResult,
+  toTrade: (row: Record<string, unknown>, index: number) => PoliticalTradeRow,
+  now: Date
+): { trades: PoliticalTradeRow[]; dropped: string[] } | { failureReason: string } {
   if (result.error) return { failureReason: result.error };
   if (result.invalidRowIndexes.length > 0) {
     return { failureReason: `invalid rows: ${result.invalidRowIndexes.map((index) => ptrRowInvalidReason(result.rows[index] ?? {}) ? `row ${index + 1} ${ptrRowInvalidReason(result.rows[index] ?? {})}` : String(index + 1)).join("; ")}` };
@@ -177,8 +185,8 @@ export function houseFilingRows(filing: HouseIndexFiling, source: RawDisclosureS
     availabilitySource: HOUSE_AVAILABILITY_SOURCE,
   }, source, { filingDate, availableAt }, row, index), extraction.processedAt);
   return "failureReason" in mapped
-    ? { filing: filingRow("failed", mapped.failureReason, 0), trades: [] }
-    : { filing: filingRow("ok", null, mapped.trades.length), trades: mapped.trades };
+    ? { filing: filingRow("failed", mapped.failureReason, 0), trades: [], dropped: [] }
+    : { filing: filingRow("ok", sanitizationNote(mapped.dropped), mapped.trades.length), trades: mapped.trades, dropped: mapped.dropped };
 }
 
 function senateFilingRow(report: SenateReportSource, parseMethod: "html" | "paper", status: PoliticalExtractionStatus, reason: string | null, count: number, provenance: { model: string; contractVersion: string; ocrArchiveKey: string | null; amendedReportDate: string | null } | null = null): PoliticalFilingRow {
@@ -198,7 +206,7 @@ function senateFilingRow(report: SenateReportSource, parseMethod: "html" | "pape
 }
 
 export function senateFilingWithoutTrades(report: SenateReportSource, parseMethod: "html" | "paper", status: "failed" | "unsupported", reason: string): PoliticalFilingRows {
-  return { filing: senateFilingRow(report, parseMethod, status, reason, 0), trades: [] };
+  return { filing: senateFilingRow(report, parseMethod, status, reason, 0), trades: [], dropped: [] };
 }
 
 export function senatePaperFilingRows(report: SenateReportSource, extraction: SenatePaperExtractionRecord): PoliticalFilingRows {
@@ -211,8 +219,8 @@ export function senatePaperFilingRows(report: SenateReportSource, extraction: Se
     availabilitySource: SENATE_AVAILABILITY_SOURCE,
   }, report, { filingDate: base.filingDate, availableAt: base.availableAt }, row, index), report.processedAt);
   return "failureReason" in mapped
-    ? { filing: { ...base, extractionStatus: "failed", failureReason: mapped.failureReason }, trades: [] }
-    : { filing: { ...base, extractedRows: mapped.trades.length }, trades: mapped.trades };
+    ? { filing: { ...base, extractionStatus: "failed", failureReason: mapped.failureReason }, trades: [], dropped: [] }
+    : { filing: { ...base, failureReason: sanitizationNote(mapped.dropped), extractedRows: mapped.trades.length }, trades: mapped.trades, dropped: mapped.dropped };
 }
 
 /**
@@ -267,7 +275,11 @@ export function senateElectronicFilingRows(report: SenateReportSource, transacti
       sourceUrl: report.sourceUrl, rawArchiveKey: report.rawArchiveKey, rawSha256: report.rawSha256,
     }];
   });
-  if (problems.length > 0) return { filing: { ...base, extractionStatus: "failed", failureReason: problems.join("; ") }, trades: [] };
+  if (problems.length > 0) return { filing: { ...base, extractionStatus: "failed", failureReason: problems.join("; ") }, trades: [], dropped: [] };
   const sanitized = sanitizePoliticalTrades(trades, latestUsablePoliticalDate(report.processedAt));
-  return { filing: { ...base, extractedRows: sanitized.trades.length }, trades: sanitized.trades };
+  return {
+    filing: { ...base, failureReason: sanitizationNote(sanitized.dropped), extractedRows: sanitized.trades.length },
+    trades: sanitized.trades,
+    dropped: sanitized.dropped,
+  };
 }
