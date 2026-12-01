@@ -16,6 +16,7 @@ const SENSOR_SETTLE_MS = 5_000;
 const AGREEMENT_CHECKBOX = "#agree_statement";
 const SENATE_REQUEST_RETRIES = 4;
 const SENATE_PAGE_SIZE = 100;
+export const SENATE_MAX_SEARCH_PAGES = 1_000;
 const SENATE_MEDIA_ORIGINS = new Set([
   EFD_ORIGIN,
   "https://efd-media-public.senate.gov",
@@ -142,10 +143,14 @@ export function parseSenateElectronicPtr(html: string): SenateElectronicTransact
     if (cells.length !== ELECTRONIC_COLUMNS.length || cells.some((cell) => cell === undefined)) {
       throw new Error(`Senate transaction row has ${cells.length} cells`);
     }
-    const [rowNumber, transactionDate, owner, ticker, assetName, assetType, type, amount, comment] =
+    const [rawRowNumber, transactionDate, owner, ticker, assetName, assetType, type, amount, comment] =
       cells as [string, string, string, string, string, string, string, string, string];
+    const rowNumber = Number(rawRowNumber);
+    if (!/^\d+$/.test(rawRowNumber) || !Number.isSafeInteger(rowNumber) || rowNumber < 1) {
+      throw new Error(`Senate transaction row has invalid row number: "${rawRowNumber}"`);
+    }
     return {
-      rowNumber: Number(rowNumber), transactionDate, owner, ticker: dashAsNull(ticker), assetName,
+      rowNumber, transactionDate, owner, ticker: dashAsNull(ticker), assetName,
       assetType, transactionType: type, amount, comment: dashAsNull(comment),
     };
   });
@@ -153,6 +158,25 @@ export function parseSenateElectronicPtr(html: string): SenateElectronicTransact
 
 export interface SenateSearchPage {
   rows: SenateSearchRow[];
+  recordsTotal?: number;
+  recordsFiltered?: number;
+}
+
+export function defaultSenateFirefoxPath(): string | undefined {
+  const defaultPaths = process.platform === "darwin"
+    ? ["/Applications/Firefox.app/Contents/MacOS/firefox"]
+    : process.platform === "linux"
+      ? ["/usr/bin/firefox-esr", "/usr/bin/firefox"]
+      : [];
+  return defaultPaths.find((path) => existsSync(path));
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function searchPageSignature(rows: readonly SenateSearchRow[]): string {
+  return JSON.stringify(rows.map((row) => [row.reportPath, row.submittedDate]));
 }
 
 class SenateEfdHttpError extends Error {
@@ -184,10 +208,7 @@ export class SenateEfdSession {
   /** Opens a temporary Firefox session. Callers must close it when finished. */
   static async open(acceptedTerms: boolean, firefoxExecutablePath?: string): Promise<SenateEfdSession> {
     if (!acceptedTerms) throw new Error("Senate access requires explicit acceptance of the eFD prohibition agreement");
-    const defaultPaths = process.platform === "darwin"
-      ? ["/Applications/Firefox.app/Contents/MacOS/firefox"]
-      : process.platform === "linux" ? ["/usr/bin/firefox-esr", "/usr/bin/firefox"] : [];
-    const executablePath = firefoxExecutablePath ?? defaultPaths.find((path) => existsSync(path));
+    const executablePath = firefoxExecutablePath ?? defaultSenateFirefoxPath();
     if (!executablePath) {
       throw new Error("Senate eFD requires Firefox. Install it or supply its executable path (--firefox-path in the CLI)");
     }
@@ -285,13 +306,30 @@ export class SenateEfdSession {
   }
 
   /** All PTRs submitted on or after submittedStartDate (MM/DD/YYYY). */
-  async searchPeriodicTransactionReports(submittedStartDate: string): Promise<SenateSearchRow[]> {
+  async searchPeriodicTransactionReports(
+    submittedStartDate: string,
+    options?: { maxPages?: number },
+  ): Promise<SenateSearchRow[]> {
+    const maxPages = options?.maxPages ?? SENATE_MAX_SEARCH_PAGES;
     const rows: SenateSearchRow[] = [];
-    for (let start = 0; ; start += SENATE_PAGE_SIZE) {
+    const seenPageSignatures = new Set<string>();
+    for (let pageIndex = 0, start = 0; pageIndex < maxPages; pageIndex += 1, start += SENATE_PAGE_SIZE) {
       const page = await this.searchPeriodicTransactionReportPage({ start, length: SENATE_PAGE_SIZE, submittedStartDate });
+      if (page.rows.length === 0) return rows;
+      if (page.rows.length >= SENATE_PAGE_SIZE) {
+        const signature = searchPageSignature(page.rows);
+        if (seenPageSignatures.has(signature)) {
+          throw new Error(`Senate eFD search repeated a page at start=${start} without making pagination progress`);
+        }
+        seenPageSignatures.add(signature);
+      }
       rows.push(...page.rows);
-      if (page.rows.length < SENATE_PAGE_SIZE) return rows;
+      const declaredTotal = page.recordsFiltered ?? page.recordsTotal;
+      if (page.rows.length < SENATE_PAGE_SIZE || (declaredTotal !== undefined && rows.length >= declaredTotal)) {
+        return rows;
+      }
     }
+    throw new Error(`Senate eFD search exceeded ${maxPages} pages without completing`);
   }
 
   /** One page of PTRs submitted on or after submittedStartDate (MM/DD/YYYY). */
@@ -317,6 +355,9 @@ export class SenateEfdSession {
     if (!payload || typeof payload !== "object" || !("data" in payload) || !Array.isArray(payload.data)) {
       throw new Error("Senate eFD search response did not include a data array");
     }
+    const record = payload as Record<string, unknown>;
+    const recordsTotal = nonNegativeInteger(record.recordsTotal);
+    const recordsFiltered = nonNegativeInteger(record.recordsFiltered);
     return {
       rows: payload.data.map((row: unknown): SenateSearchRow => {
         if (!Array.isArray(row) || row.length < 5 || !row.every((cell) => typeof cell === "string")) {
@@ -332,6 +373,8 @@ export class SenateEfdSession {
           submittedDate: submittedDate.trim(),
         };
       }),
+      ...(recordsTotal !== undefined ? { recordsTotal } : {}),
+      ...(recordsFiltered !== undefined ? { recordsFiltered } : {}),
     };
   }
 

@@ -3,6 +3,8 @@ import JSZip from "jszip";
 import { fetchBuffer } from "./http";
 
 export const HOUSE_PTR_FILING_TYPE = "P";
+export const HOUSE_INDEX_ZIP_MAX_BYTES = 256 * 1024 * 1024;
+export const HOUSE_PTR_PDF_MAX_BYTES = 64 * 1024 * 1024;
 const HOUSE_CLERK_ORIGIN = "https://disclosures-clerk.house.gov";
 const REQUIRED_COLUMNS = ["prefix", "last", "first", "suffix", "filingtype", "statedst", "year", "filingdate", "docid"] as const;
 type IndexColumn = (typeof REQUIRED_COLUMNS)[number];
@@ -72,9 +74,9 @@ export function housePtrPdfUrl(year: number, docId: string): string {
 }
 
 export function fetchHouseIndexZip(year: number): Promise<Buffer> {
-  return fetchBuffer(houseIndexZipUrl(year));
+  return fetchBuffer(houseIndexZipUrl(year), { maxBytes: HOUSE_INDEX_ZIP_MAX_BYTES });
 }
 
 export function fetchHousePtrPdf(year: number, docId: string): Promise<Buffer> {
-  return fetchBuffer(housePtrPdfUrl(year, docId));
+  return fetchBuffer(housePtrPdfUrl(year, docId), { maxBytes: HOUSE_PTR_PDF_MAX_BYTES });
 }

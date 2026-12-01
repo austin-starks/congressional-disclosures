@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -41,5 +41,17 @@ describe("LocalCache", () => {
     expect(() => cache.path("../responses", "key")).toThrow("Invalid cache namespace");
     expect(() => cache.path("responses", "key", "/../../outside")).toThrow("Invalid cache extension");
     expect(dirname(cache.path("responses", "key"))).toBe(join(temp, "cache", "responses"));
+  });
+
+  test("writes JSON atomically under concurrent writes without leaving temp files", async () => {
+    const cache = new LocalCache(join(temp, "cache"));
+    await Promise.all(
+      Array.from({ length: 10 }, (_, index) => cache.writeJson("shared-key", { index, ok: true }))
+    );
+    const stored = await cache.readJson("shared-key");
+    expect(stored).toMatchObject({ ok: true });
+    const entries = await readdir(join(temp, "cache", "responses"));
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatch(/^[a-f0-9]{64}\.json$/);
   });
 });

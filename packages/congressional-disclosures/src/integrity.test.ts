@@ -146,6 +146,15 @@ describe("lake integrity", () => {
     ).toEqual(["house:20000001:0: not JSON", "house:20000001:1: missing trade 20000001:9"]);
   });
 
+  it("invalid contributorRowIds rejects a cross-chamber trade collision with the same docId and rowIndex", () => {
+    expect(
+      invalidContributorRowIds(
+        [event("20000001", { chamber: "senate", eventId: "senate:20000001:0", contributorRowIds: '["20000001:0"]' })],
+        [trade("20000001", 0, { chamber: "house" })]
+      )
+    ).toEqual(["senate:20000001:0: missing trade 20000001:0"]);
+  });
+
   it("dated after filing catches a transaction printed after its filing date", () => {
     expect(
       tradesDatedAfterFiling([

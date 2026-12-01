@@ -1,4 +1,5 @@
 import { LocalCache, requestHash } from "../runtime/cache";
+import { computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
 
 export interface OcrPageResult {
   markdown: string;
@@ -15,6 +16,9 @@ export interface MistralOcrConfig {
   model?: string;
   baseUrl?: string;
   cache?: LocalCache;
+  timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
 }
 
 function imageContentType(image: Buffer): string {
@@ -46,13 +50,43 @@ export class MistralOcrClient implements OcrClient {
     const key = `mistral-ocr-${requestHash(this.model, label, cacheBytes)}`;
     const cached = await this.config.cache?.readJson(key);
     if (cached) return pagesOf(cached);
-    const response = await fetch(this.endpoint, {
-      method: "POST", signal: AbortSignal.timeout(180_000),
-      headers: { Authorization: `Bearer ${this.config.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: this.model, document }),
-    });
-    const text = await response.text();
-    if (!response.ok) throw new Error(`Mistral OCR ${response.status}: ${text.slice(0, 500)}`);
+    const retries = this.config.retries ?? 3;
+    const retryDelayMs = this.config.retryDelayMs ?? 500;
+    const timeoutMs = this.config.timeoutMs ?? 180_000;
+    let text = "";
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      let response: Response;
+      try {
+        response = await fetch(this.endpoint, {
+          method: "POST",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { Authorization: `Bearer ${this.config.apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ model: this.model, document }),
+        });
+        text = await response.text();
+      } catch (error) {
+        lastError = error;
+        if (attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt)));
+        }
+        continue;
+      }
+      if (response.ok) {
+        lastError = null;
+        break;
+      }
+      const retryAfterMs = response.status === 429 || response.status === 503
+        ? parseRetryAfterMs(response.headers.get("retry-after"))
+        : null;
+      const httpError = new Error(`Mistral OCR ${response.status}: ${text.slice(0, 500)}`);
+      if (!isRetryableHttpStatus(response.status)) throw httpError;
+      lastError = httpError;
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt, retryAfterMs)));
+      }
+    }
+    if (lastError !== null) throw lastError instanceof Error ? lastError : new Error(String(lastError));
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== "object") throw new Error("Mistral OCR returned a non-object response");
     const payload = parsed as Record<string, unknown>;

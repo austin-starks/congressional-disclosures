@@ -87,7 +87,21 @@ describe("single flight", () => {
     if (claim.kind !== "OWNER") throw new Error("expected to own the claim");
     expect(await single.markAttempted("page-1", claim.leaseId)).toBe(true);
 
-    now = new Date(now.getTime() + ABANDONED_MS - 1000);
+    now = new Date(now.getTime() + LEASE_MS + ABANDONED_MS - 1000);
+    expect(await single.claim("page-1")).toEqual({ kind: "HELD" });
+  });
+
+  it("measures abandonedAfterMs past lease expiry rather than only from attemptedAt", async () => {
+    const backend = memoryBackend();
+    let now = new Date("2026-09-16T09:00:00Z");
+    const single = flight(backend, () => now);
+
+    const claim = await single.claim("page-1");
+    if (claim.kind !== "OWNER") throw new Error("expected to own the claim");
+    await single.markAttempted("page-1", claim.leaseId);
+
+    // ABANDONED_MS after attemptedAt is still LEASE_MS short of ABANDONED_MS past lease expiry.
+    now = new Date(now.getTime() + ABANDONED_MS + 1000);
     expect(await single.claim("page-1")).toEqual({ kind: "HELD" });
   });
 
@@ -103,7 +117,7 @@ describe("single flight", () => {
     // Past the window: a successful call would have written its result and left the claim,
     // so this one belongs to a process that is never coming back. Refusing forever would
     // poison the key for every later reader.
-    now = new Date(now.getTime() + ABANDONED_MS + 1000);
+    now = new Date(now.getTime() + LEASE_MS + ABANDONED_MS + 1000);
     const second = await single.claim("page-1");
     if (second.kind !== "OWNER") throw new Error("expected to reclaim the abandoned attempt");
 

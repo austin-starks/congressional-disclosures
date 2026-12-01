@@ -1,7 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, rename, stat, statfs, unlink } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { link, mkdir, mkdtemp, rm, stat, statfs } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
 
+import { PTR_OWNERS } from "../extraction";
 import {
   POLITICAL_ACTIONS,
   POLITICAL_CHAMBERS,
@@ -11,12 +13,10 @@ import {
   type PoliticalAction,
   type PoliticalChamber,
   type PoliticalExtractionStatus,
-  type PoliticalFilingRow,
   type PoliticalLakeSnapshot,
   type PoliticalOwner,
   type PoliticalParseMethod,
   type PoliticalTradeEventRow,
-  type PoliticalTradeRow,
   type ResolutionStatus,
 } from "../lake/types";
 import type { IdentifiedFilingRow, IdentifiedTradeRow } from "../identity/apply";
@@ -31,6 +31,7 @@ export interface MaterializeCongressionalDatasetSqliteOptions {
   databasePath: string;
   snapshot: CongressionalDatasetSnapshot;
   readParquetFile?: (path: string) => Promise<readonly unknown[]>;
+  verifyChecksums?: boolean;
   onPlan?: (plan: DatasetSqlitePlan) => void;
   onProgress?: (message: string) => void;
 }
@@ -172,7 +173,7 @@ function tradeRow(value: unknown): IdentifiedTradeRow {
     sourceTransactionId: nullableString(row, "sourceTransactionId"),
     filerFirst: stringValue(row, "filerFirst"),
     filerLast: stringValue(row, "filerLast"),
-    owner: stringValue(row, "owner") as PoliticalOwner,
+    owner: enumValue(row, "owner", PTR_OWNERS) as PoliticalOwner,
     ownerCodeRaw: nullableString(row, "ownerCodeRaw"),
     action: enumValue(row, "action", POLITICAL_ACTIONS) as PoliticalAction,
     partialSale: booleanValue(row, "partialSale"),
@@ -210,7 +211,7 @@ function eventRow(value: unknown): PoliticalTradeEventRow {
     chamber: enumValue(row, "chamber", POLITICAL_CHAMBERS) as PoliticalChamber,
     filerFirst: stringValue(row, "filerFirst"),
     filerLast: stringValue(row, "filerLast"),
-    owner: stringValue(row, "owner") as PoliticalOwner,
+    owner: enumValue(row, "owner", PTR_OWNERS) as PoliticalOwner,
     action: enumValue(row, "action", POLITICAL_ACTIONS) as PoliticalAction,
     partialSale: booleanValue(row, "partialSale"),
     transactionDate: nullableDateOnly(row, "transactionDate"),
@@ -251,13 +252,24 @@ async function availableBytes(path: string): Promise<number> {
   return bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(bytes);
 }
 
+async function statIfPresent(path: string) {
+  try {
+    return await stat(path);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 export async function datasetSqlitePlan(
   databasePath: string,
   snapshot: CongressionalDatasetSnapshot,
 ): Promise<DatasetSqlitePlan> {
   const database = resolve(databasePath);
   await mkdir(dirname(database), { recursive: true });
-  const estimatedBytes = estimateDatasetSqliteBytes(snapshot);
+  // Replacing an existing snapshot can journal its old pages until publication commits.
+  const existingBytes = (await statIfPresent(database))?.size ?? 0;
+  const estimatedBytes = estimateDatasetSqliteBytes(snapshot) + existingBytes;
   const freeBytes = await availableBytes(dirname(database));
   return {
     database,
@@ -276,12 +288,19 @@ function assertEnoughSqliteSpace(plan: DatasetSqlitePlan): void {
   }
 }
 
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
 async function readRows<T>(
   datasetDirectory: string,
   tableName: string,
   table: DatasetTable,
   convert: (value: unknown) => T,
   readParquetFile: (path: string) => Promise<readonly unknown[]>,
+  verifyChecksum: boolean,
   onProgress?: (message: string) => void,
 ): Promise<T[]> {
   const rows: T[] = [];
@@ -292,8 +311,14 @@ async function readRows<T>(
       if (!entry.publicPath.startsWith(expectedPrefix) || !path.startsWith(`${datasetDirectory}${sep}`)) {
         throw new Error(`${entry.publicPath} is not a safe ${tableName} dataset path`);
       }
+      if (verifyChecksum && entry.sha256) {
+        const actualSha256 = await sha256File(path);
+        if (actualSha256 !== entry.sha256) {
+          throw new Error(`${entry.publicPath} checksum mismatch: expected ${entry.sha256}, received ${actualSha256}`);
+        }
+      }
       const parquetRows = await readParquetFile(path);
-      rows.push(...parquetRows.map((row) => convert(row)));
+      for (const row of parquetRows) rows.push(convert(row));
       onProgress?.(`Read ${entry.publicPath}`);
     }
   }
@@ -312,11 +337,38 @@ async function readParquetFile(path: string): Promise<readonly unknown[]> {
   return parquetReadObjects({ file, compressors });
 }
 
-async function removeSqliteFiles(path: string): Promise<void> {
-  await Promise.all([path, `${path}-shm`, `${path}-wal`].map((candidate) => unlink(candidate).catch((error: unknown) => {
-    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    if (code !== "ENOENT") throw error;
-  })));
+async function publishDatabase(database: string, snapshot: PoliticalLakeSnapshot): Promise<void> {
+  if (await statIfPresent(database)) {
+    SQLitePoliticalRepository.publishSnapshot(database, snapshot);
+    return;
+  }
+
+  // A journal without its database can contain the only surviving recovery data.
+  const journals = await Promise.all(["-wal", "-shm", "-journal"].map((suffix) => statIfPresent(database + suffix)));
+  if (journals.some(Boolean)) {
+    if (await statIfPresent(database)) {
+      SQLitePoliticalRepository.publishSnapshot(database, snapshot);
+      return;
+    }
+    throw new Error(`SQLite recovery files exist without their database at ${database}`);
+  }
+
+  const stage = await mkdtemp(database + ".partial-");
+  const ready = join(stage, "snapshot.sqlite");
+  try {
+    SQLitePoliticalRepository.publishSnapshot(ready, snapshot);
+    try {
+      await link(ready, database);
+    } catch (error) {
+      if (!error || typeof error !== "object" || !("code" in error)) throw error;
+      // A concurrent creator wins the pathname. Filesystems without hard links
+      // also support publishing the complete schema and contents by transaction.
+      if (!["EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"].includes(String(error.code))) throw error;
+      SQLitePoliticalRepository.publishSnapshot(database, snapshot);
+    }
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 }
 
 export async function materializeCongressionalDatasetSqlite(
@@ -325,6 +377,7 @@ export async function materializeCongressionalDatasetSqlite(
   for (const name of REQUIRED_TABLES) requiredTable(options.snapshot, name);
   const datasetDirectory = resolve(options.datasetDirectory);
   const database = resolve(options.databasePath);
+  const verifyChecksum = options.verifyChecksums ?? options.readParquetFile === undefined;
   const parquetReader = options.readParquetFile ?? readParquetFile;
   const sqlitePlan = await datasetSqlitePlan(database, options.snapshot);
   options.onPlan?.(sqlitePlan);
@@ -337,6 +390,7 @@ export async function materializeCongressionalDatasetSqlite(
       requiredTable(options.snapshot, "political_filings"),
       filingRow,
       parquetReader,
+      verifyChecksum,
       options.onProgress,
     ),
     trades: await readRows(
@@ -345,6 +399,7 @@ export async function materializeCongressionalDatasetSqlite(
       requiredTable(options.snapshot, "political_trades"),
       tradeRow,
       parquetReader,
+      verifyChecksum,
       options.onProgress,
     ),
     events: await readRows(
@@ -353,28 +408,12 @@ export async function materializeCongressionalDatasetSqlite(
       requiredTable(options.snapshot, "political_trade_events"),
       eventRow,
       parquetReader,
+      verifyChecksum,
       options.onProgress,
     ),
   };
 
-  const partial = `${database}.partial-${randomUUID()}`;
-  await removeSqliteFiles(partial);
-  const repository = new SQLitePoliticalRepository(partial);
-  try {
-    await repository.replaceSnapshot(lake);
-    const counts = await repository.counts();
-    if (counts.filings !== lake.filings.length || counts.trades !== lake.trades.length || counts.events !== lake.events.length) {
-      throw new Error(`SQLite row count mismatch after import: ${JSON.stringify(counts)}`);
-    }
-  } catch (error) {
-    await repository.close().catch(() => undefined);
-    await removeSqliteFiles(partial);
-    throw error;
-  }
-  await repository.close();
-
-  await rename(partial, database);
-  await removeSqliteFiles(partial);
+  await publishDatabase(database, lake);
   options.onProgress?.(`Created ${database}`);
   const databaseBytes = (await stat(database)).size;
   return {

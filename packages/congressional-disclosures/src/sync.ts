@@ -384,7 +384,7 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
       discovered += filings.length;
       const queue = filings.filter((filing) => shouldProcess({ chamber: "house", docId: filing.docId }));
       skipped += filings.length - queue.length;
-      const selected = queue.slice(0, Math.max(0, max - processed));
+      const selected = queue.slice(0, Math.max(0, max - planned));
       planned += selected.length;
       // Audit coverage is judged against filings this run attempted or previously
       // completed, never the unattempted tail a bound or interruption leaves behind.
@@ -404,13 +404,14 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
           options.onProgress?.({ stage: "extract", chamber: "house", docId: filing.docId, message: "extracting filing" });
           if (options.completion) await commit(await extractHouse(filing, pdf, options.completion, options.ocr, model, options.cache, now));
         } catch (error) {
+          processed += 1;
           failed += 1;
           options.onProgress?.({ stage: "extract", chamber: "house", docId: filing.docId, message: `failed: ${message(error)}` });
         }
       }
     }
 
-    if (chamber !== "house" && processed < max) {
+    if (chamber !== "house" && planned < max) {
       if (!options.acceptSenateTerms) throw new Error("Senate sync requires --accept-senate-terms");
       options.onProgress?.({ stage: "discover", chamber: "senate", message: "opening Senate eFD session" });
       let senateSource = options.sources?.senate;
@@ -431,7 +432,7 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
         discovered += reports.length;
         const queue = reports.filter((report) => shouldProcess({ chamber: "senate", docId: senateReportId(report.reportPath) }));
         skipped += reports.length - queue.length;
-        const selected = queue.slice(0, Math.max(0, max - processed));
+        const selected = queue.slice(0, Math.max(0, max - planned));
         planned += selected.length;
         const unattemptedSenate = new Set(queue.slice(selected.length).map((report) => key({ chamber: "senate", docId: senateReportId(report.reportPath) })));
         indexed.push(...reports
@@ -447,6 +448,7 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
           try {
             await commit(await extractSenate(report, senateSource, options.completion, options.ocr, model, options.cache, now));
           } catch (error) {
+            processed += 1;
             failed += 1;
             options.onProgress?.({ stage: "extract", chamber: "senate", docId, message: `failed: ${message(error)}` });
           }

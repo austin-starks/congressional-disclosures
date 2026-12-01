@@ -70,9 +70,20 @@ export class ManifestParquetPoliticalRepository implements PoliticalRepository {
     if (updates.length === 0) return;
     const snapshot = await this.snapshot();
     const replaced = new Set(updates.map((update) => filingKey(update.filing)));
+    const affectedYears = new Set<number>();
+    for (const row of snapshot.filings) {
+      if (replaced.has(filingKey(row))) affectedYears.add(yearOf(row));
+    }
+    for (const row of snapshot.trades) {
+      if (replaced.has(filingKey(row))) affectedYears.add(row.availableAt.getUTCFullYear());
+    }
+    for (const update of updates) {
+      affectedYears.add(yearOf(update.filing));
+      for (const trade of update.trades) affectedYears.add(trade.availableAt.getUTCFullYear());
+    }
     const filings = [...snapshot.filings.filter((row) => !replaced.has(filingKey(row))), ...updates.map((update) => update.filing)];
     const trades = [...snapshot.trades.filter((row) => !replaced.has(filingKey(row))), ...updates.flatMap((update) => update.trades)];
-    await this.publish(snapshot, filings, trades, new Set(updates.map((update) => yearOf(update.filing))), runId);
+    await this.publish(snapshot, filings, trades, affectedYears, runId);
   }
 
   async reidentify(resolver: MemberResolver): Promise<number> {

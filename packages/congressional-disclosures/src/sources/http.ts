@@ -4,13 +4,15 @@ import { join } from "node:path";
 function packageVersion(): string {
   try {
     const raw = JSON.parse(readFileSync(join(__dirname, "..", "..", "package.json"), "utf8")) as { version?: unknown };
-    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "2.2.3";
+    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "2.2.5";
   } catch {
-    return "2.2.3";
+    return "2.2.5";
   }
 }
 
 export const DEFAULT_USER_AGENT = `congressional-disclosures/${packageVersion()}`;
+
+const MAX_RETRY_AFTER_MS = 60_000;
 
 export interface HttpOptions {
   timeoutMs?: number;
@@ -21,34 +23,68 @@ export interface HttpOptions {
   maxBytes?: number;
 }
 
-function isRetryableStatus(status: number): boolean {
+export function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || status >= 500;
+}
+
+export function parseRetryAfterMs(header: string | null | undefined, maxMs = MAX_RETRY_AFTER_MS): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(maxMs, Math.round(seconds * 1000));
+    }
+  }
+  const timestamp = Date.parse(trimmed);
+  if (!Number.isNaN(timestamp)) {
+    return Math.min(maxMs, Math.max(0, timestamp - Date.now()));
+  }
+  return null;
+}
+
+export function computeRetryDelayMs(baseDelayMs: number, attempt: number, retryAfterMs: number | null = null): number {
+  if (retryAfterMs !== null) return retryAfterMs;
+  const exponential = baseDelayMs * 2 ** attempt;
+  return Math.max(1, Math.round(exponential * (0.75 + Math.random() * 0.5)));
 }
 
 export async function fetchWithRetry(url: string, init: RequestInit = {}, options: HttpOptions = {}): Promise<Response> {
   const retries = options.retries ?? 4;
   const retryDelayMs = options.retryDelayMs ?? 500;
+  const timeoutMs = options.timeoutMs ?? 120_000;
   let last: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
     let response: Response;
     try {
       response = await fetch(url, {
         ...init,
-        signal: AbortSignal.timeout(options.timeoutMs ?? 120_000),
+        signal,
         headers: { "User-Agent": DEFAULT_USER_AGENT, ...options.headers, ...init.headers },
       });
     } catch (error) {
+      if (init.signal?.aborted) throw error;
       last = error;
-      if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * 2 ** attempt));
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt)));
+      }
       continue;
     }
 
     if (response.ok || options.acceptedStatuses?.includes(response.status)) return response;
+    const retryAfterMs = response.status === 429 || response.status === 503
+      ? parseRetryAfterMs(response.headers.get("retry-after"))
+      : null;
     await response.body?.cancel().catch(() => undefined);
     const httpError = new Error(`${response.status} ${response.statusText} from ${url}`);
-    if (!isRetryableStatus(response.status)) throw httpError;
+    if (!isRetryableHttpStatus(response.status)) throw httpError;
     last = httpError;
-    if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * 2 ** attempt));
+    if (attempt < retries) {
+      await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt, retryAfterMs)));
+    }
   }
   throw last instanceof Error ? last : new Error(`Request failed: ${url}`);
 }

@@ -117,6 +117,13 @@ describe("Senate eFD sources", () => {
     expect(() => parseSenateElectronicPtr(html)).toThrow(/Senate transaction row has \d+ cells/);
   });
 
+  test("rejects a row with a non-numeric or invalid row number", () => {
+    const badRow = ELECTRONIC_HTML.replace("<td>1</td>", "<td>abc</td>");
+    expect(() => parseSenateElectronicPtr(badRow)).toThrow(/invalid row number/);
+    const emptyRow = ELECTRONIC_HTML.replace("<td>1</td>", "<td></td>");
+    expect(() => parseSenateElectronicPtr(emptyRow)).toThrow(/invalid row number/);
+  });
+
   test("collects paper-report page image URLs", () => {
     const html = `<html><body>
       <img class="filingImage" src="/search/view/paper/abc/1.png" />

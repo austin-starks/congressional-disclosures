@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const packageRoot = join(root, "packages", "congressional-disclosures");
-const subpaths = ["backfill", "extraction", "integrity", "lake", "sources", "storage"];
+const subpaths = ["backfill", "dataset", "extraction", "integrity", "lake", "sources", "storage"];
 
 async function json(path) {
   return JSON.parse(await readFile(path, "utf8"));

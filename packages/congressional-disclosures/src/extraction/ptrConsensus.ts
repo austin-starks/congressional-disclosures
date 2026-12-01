@@ -43,6 +43,7 @@ export const PTR_ROW_SIGNATURE_FIELDS = [
   "owner",
   "partial_sale",
   "source_transaction_id",
+  "filing_status",
   "ocr_rows",
 ] as const;
 
@@ -61,6 +62,7 @@ export function ptrRowSignatureFields(row: Record<string, unknown>): unknown[] {
     typeof row.owner === "string" ? row.owner : null,
     typeof row.partial_sale === "boolean" ? row.partial_sale : null,
     text(row.source_transaction_id),
+    text(row.filing_status)?.toLowerCase() ?? null,
     cited,
   ];
 }
@@ -132,6 +134,31 @@ function sharedRows(reads: readonly PtrDocumentResult[], pick: (read: PtrDocumen
     .sort((a, b) => a - b);
 }
 
+/** Preserve non-empty option/comment descriptions from an agreeing peer read when the primary omitted them. */
+function mergeAgreedRow(primary: Record<string, unknown>, peer: Record<string, unknown>): Record<string, unknown> {
+  if (text(primary.transaction_description) !== null) return primary;
+  if (text(peer.transaction_description) === null) return primary;
+  return { ...primary, transaction_description: peer.transaction_description };
+}
+
+function mergeAgreedDocument(primary: PtrDocumentResult, peers: readonly PtrDocumentResult[]): PtrDocumentResult {
+  let changed = false;
+  const rows = primary.rows.map((row, index) => {
+    let merged = row;
+    for (const peer of peers) {
+      const peerRow = peer.rows[index];
+      if (!peerRow) continue;
+      const next = mergeAgreedRow(merged, peerRow);
+      if (next !== merged) {
+        merged = next;
+        changed = true;
+      }
+    }
+    return merged;
+  });
+  return changed ? { ...primary, rows } : primary;
+}
+
 function voteWindow(
   id: string,
   window: PtrRowWindow,
@@ -150,7 +177,25 @@ function voteWindow(
       const shared = counts.map((count) => count.get(signature) ?? 0).sort((a, b) => b - a)[1] ?? 0;
       const copies = kept.get(signature) ?? 0;
       if (copies < shared) {
-        rows.push(row);
+        let merged = row;
+        if (text(merged.transaction_description) === null) {
+          for (let peerReadIndex = 0; peerReadIndex < usable.length; peerReadIndex += 1) {
+            if (peerReadIndex === readIndex) continue;
+            const peerRead = usable[peerReadIndex]!;
+            const peerSignatures = signatures[peerReadIndex]!;
+            let seenInPeer = 0;
+            for (let peerRowIndex = 0; peerRowIndex < peerSignatures.length; peerRowIndex += 1) {
+              if (peerSignatures[peerRowIndex] !== signature) continue;
+              if (seenInPeer === copies) {
+                merged = mergeAgreedRow(merged, peerRead.rows[peerRowIndex]!);
+                break;
+              }
+              seenInPeer += 1;
+            }
+            if (text(merged.transaction_description) !== null) break;
+          }
+        }
+        rows.push(merged);
         kept.set(signature, copies + 1);
       }
     });
@@ -203,12 +248,16 @@ export function decidePtrConsensus(
   return ids.map((id): PtrConsensusDecision => {
     const all = reads.map((read) => read.get(id));
     const [a, b] = all;
-    if (a && readsAgree(a, b)) return { id, outcome: "agreed", result: a };
+    if (a && b && readsAgree(a, b)) return { id, outcome: "agreed", result: mergeAgreedDocument(a, [b]) };
     const later = all.slice(2);
     if (!later.some(Boolean)) return failed(id, "first two extraction reads disagreed and no later read ran");
     for (const [offset, read] of later.entries()) {
-      if (read && all.slice(0, offset + 2).some((earlier) => readsAgree(read, earlier))) {
-        return { id, outcome: "arbitrated", result: read };
+      if (!read) continue;
+      const agreeingEarlier = all
+        .slice(0, offset + 2)
+        .filter((earlier): earlier is PtrDocumentResult => Boolean(earlier && readsAgree(read, earlier)));
+      if (agreeingEarlier.length > 0) {
+        return { id, outcome: "arbitrated", result: mergeAgreedDocument(read, agreeingEarlier) };
       }
     }
     const present = all.filter((read): read is PtrDocumentResult => Boolean(read));

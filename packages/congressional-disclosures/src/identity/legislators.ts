@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
 import type { Legislator, LegislatorsSnapshot, LegislatorTerm } from "./types";
 
 /** Public-domain (CC0-1.0) member data; JSON is built onto the `gh-pages` branch, never `main`. */
@@ -9,14 +10,59 @@ export const LEGISLATORS_REPOSITORY = "unitedstates/congress-legislators";
 export const LEGISLATORS_BRANCH = "gh-pages";
 const FILES = { current: "legislators-current.json", historical: "legislators-historical.json" } as const;
 const FULL_SHA = /^[0-9a-f]{40}$/;
+const DEFAULT_LEGISLATORS_TIMEOUT_MS = 30_000;
+const DEFAULT_LEGISLATORS_RETRIES = 2;
+const DEFAULT_LEGISLATORS_RETRY_DELAY_MS = 250;
 
 export interface LegislatorsFetch {
-  (url: string, init?: { headers?: Record<string, string> }): Promise<{
+  (url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<{
     ok: boolean;
     status: number;
+    headers?: { get(name: string): string | null };
     arrayBuffer(): Promise<ArrayBuffer>;
     json(): Promise<unknown>;
   }>;
+}
+
+export interface LegislatorsRequestOptions {
+  timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
+}
+
+function assertFullSha(commit: string): string {
+  if (!FULL_SHA.test(commit)) throw new Error(`legislators commit must be a full SHA, got ${commit}`);
+  return commit;
+}
+
+async function fetchWithTimeoutAndRetry<T>(
+  fetcher: LegislatorsFetch,
+  url: string,
+  description: string,
+  read: (response: Awaited<ReturnType<LegislatorsFetch>>) => Promise<T>,
+  options?: LegislatorsRequestOptions,
+  headers?: Record<string, string>,
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_LEGISLATORS_TIMEOUT_MS;
+  const retries = options?.retries ?? DEFAULT_LEGISLATORS_RETRIES;
+  const retryDelayMs = options?.retryDelayMs ?? DEFAULT_LEGISLATORS_RETRY_DELAY_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    let response: Awaited<ReturnType<LegislatorsFetch>> | undefined;
+    try {
+      response = await fetcher(url, {
+        ...(headers ? { headers } : {}),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (response.ok) return await read(response);
+      throw new Error(`${description} failed with HTTP ${response.status}`);
+    } catch (error) {
+      if (attempt >= retries || (response && !response.ok && !isRetryableHttpStatus(response.status))) throw error;
+      const retryAfter = response?.status === 429 || response?.status === 503
+        ? parseRetryAfterMs(response.headers?.get("retry-after"))
+        : null;
+      await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt, retryAfter)));
+    }
+  }
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -77,7 +123,7 @@ function parseFile(bytes: Uint8Array, file: string): Legislator[] {
 
 /** Parse the two upstream files into a snapshot that records exactly which bytes it used. */
 export function legislatorsFromFiles(commit: string, current: Uint8Array, historical: Uint8Array): LegislatorsSnapshot {
-  if (!FULL_SHA.test(commit)) throw new Error(`legislators commit must be a full SHA, got ${commit}`);
+  assertFullSha(commit);
   return {
     commit,
     sha256: { current: sha256(current), historical: sha256(historical) },
@@ -86,12 +132,19 @@ export function legislatorsFromFiles(commit: string, current: Uint8Array, histor
 }
 
 /** The newest `gh-pages` commit, from the GitHub API. */
-export async function latestLegislatorsCommit(fetcher: LegislatorsFetch = fetch): Promise<string> {
-  const response = await fetcher(`https://api.github.com/repos/${LEGISLATORS_REPOSITORY}/commits/${LEGISLATORS_BRANCH}`, {
-    headers: { accept: "application/vnd.github+json" },
-  });
-  if (!response.ok) throw new Error(`GitHub commit lookup failed with HTTP ${response.status}`);
-  const commit = text(record(await response.json(), "commit response").sha, "commit sha");
+export async function latestLegislatorsCommit(
+  fetcher: LegislatorsFetch = fetch,
+  options?: LegislatorsRequestOptions,
+): Promise<string> {
+  const body = await fetchWithTimeoutAndRetry(
+    fetcher,
+    `https://api.github.com/repos/${LEGISLATORS_REPOSITORY}/commits/${LEGISLATORS_BRANCH}`,
+    "GitHub commit lookup",
+    (response) => response.json(),
+    options,
+    { accept: "application/vnd.github+json" },
+  );
+  const commit = text(record(body, "commit response").sha, "commit sha");
   if (!FULL_SHA.test(commit)) throw new Error(`GitHub returned a malformed commit ${commit}`);
   return commit;
 }
@@ -100,22 +153,36 @@ export async function latestLegislatorsCommit(fetcher: LegislatorsFetch = fetch)
 export async function downloadLegislators(
   commit: string,
   fetcher: LegislatorsFetch = fetch,
+  options?: LegislatorsRequestOptions,
 ): Promise<{ current: Uint8Array; historical: Uint8Array }> {
+  assertFullSha(commit);
   const get = async (file: string): Promise<Uint8Array> => {
-    const response = await fetcher(`https://raw.githubusercontent.com/${LEGISLATORS_REPOSITORY}/${commit}/${file}`);
-    if (!response.ok) throw new Error(`${file} at ${commit} failed with HTTP ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
+    const bytes = await fetchWithTimeoutAndRetry(
+      fetcher,
+      `https://raw.githubusercontent.com/${LEGISLATORS_REPOSITORY}/${commit}/${file}`,
+      `${file} at ${commit}`,
+      (response) => response.arrayBuffer(),
+      options,
+    );
+    return new Uint8Array(bytes);
   };
   const [current, historical] = await Promise.all([get(FILES.current), get(FILES.historical)]);
   return { current, historical };
 }
 
 async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
-  await writeFile(`${path}.tmp`, bytes);
-  await rename(`${path}.tmp`, path);
+  const partial = `${path}.partial-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(partial, bytes);
+    await rename(partial, path);
+  } catch (error) {
+    await unlink(partial).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function readCached(dir: string, commit: string): Promise<LegislatorsSnapshot | null> {
+  if (!FULL_SHA.test(commit)) return null;
   try {
     const [current, historical] = await Promise.all([
       readFile(join(dir, commit, FILES.current)),
@@ -127,7 +194,7 @@ async function readCached(dir: string, commit: string): Promise<LegislatorsSnaps
   }
 }
 
-export interface LoadLegislatorsOptions {
+export interface LoadLegislatorsOptions extends LegislatorsRequestOptions {
   /** Where downloaded files are kept, one folder per commit, plus a `latest` pointer. */
   cacheDir: string;
   /** Pin a commit instead of looking up the newest. */
@@ -141,11 +208,17 @@ export interface LoadLegislatorsOptions {
  * before; a first sync with no cache and no network fails loudly.
  */
 export async function loadLegislators(options: LoadLegislatorsOptions): Promise<LegislatorsSnapshot> {
+  if (options.commit !== undefined) assertFullSha(options.commit);
   const pointer = join(options.cacheDir, "latest");
+  const requestOptions: LegislatorsRequestOptions = {
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.retries !== undefined ? { retries: options.retries } : {}),
+    ...(options.retryDelayMs !== undefined ? { retryDelayMs: options.retryDelayMs } : {}),
+  };
   let commit = options.commit;
   if (!commit) {
     try {
-      commit = await latestLegislatorsCommit(options.fetcher);
+      commit = await latestLegislatorsCommit(options.fetcher, requestOptions);
     } catch (error) {
       const cachedCommit = await readFile(pointer, "utf8").then((value) => value.trim()).catch(() => null);
       const cached = cachedCommit ? await readCached(options.cacheDir, cachedCommit) : null;
@@ -155,7 +228,7 @@ export async function loadLegislators(options: LoadLegislatorsOptions): Promise<
   }
   const cached = await readCached(options.cacheDir, commit);
   if (cached) return cached;
-  const files = await downloadLegislators(commit, options.fetcher);
+  const files = await downloadLegislators(commit, options.fetcher, requestOptions);
   const snapshot = legislatorsFromFiles(commit, files.current, files.historical);
   await mkdir(join(options.cacheDir, commit), { recursive: true });
   await writeAtomic(join(options.cacheDir, commit, FILES.current), files.current);

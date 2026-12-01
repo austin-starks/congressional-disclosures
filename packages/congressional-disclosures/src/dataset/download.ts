@@ -1,10 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, rename, statfs, unlink, writeFile } from "node:fs/promises";
 import { dirname, posix, resolve } from "node:path";
 
+import { computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
+
 export const PUBLIC_CONGRESSIONAL_DATASET = "austin-starks/congressional-stock-trades";
 const DEFAULT_REVISION = "main";
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
+const DEFAULT_DOWNLOAD_RETRIES = 4;
+const DEFAULT_DOWNLOAD_RETRY_DELAY_MS = 500;
 
 export interface DatasetFile {
   publicPath: string;
@@ -48,6 +53,8 @@ interface DownloadResponse {
   ok: boolean;
   status: number;
   statusText: string;
+  headers?: { get(name: string): string | null };
+  body?: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
@@ -57,7 +64,10 @@ export interface DownloadCongressionalDatasetOptions {
   table?: string;
   year?: number;
   revision?: string;
-  fetcher?: (url: string) => Promise<DownloadResponse>;
+  timeoutMs?: number;
+  retries?: number;
+  retryDelayMs?: number;
+  fetcher?: (url: string, init?: { signal?: AbortSignal }) => Promise<DownloadResponse>;
   onSnapshot?: (snapshot: CongressionalDatasetSnapshot) => void | Promise<void>;
   onPlan?: (plan: DatasetDownloadPlan) => void;
   onProgress?: (message: string) => void;
@@ -141,10 +151,148 @@ export function parseCongressionalDatasetSnapshot(value: unknown): Congressional
   };
 }
 
-async function fetchRequired(fetcher: (url: string) => Promise<DownloadResponse>, url: string): Promise<DownloadResponse> {
-  const response = await fetcher(url);
-  if (!response.ok) throw new Error(`Dataset request failed (${response.status} ${response.statusText}): ${url}`);
-  return response;
+async function writeAtomicFile(target: string, content: string | Uint8Array): Promise<void> {
+  const partial = `${target}.partial-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(partial, content);
+    await rename(partial, target);
+  } catch (error) {
+    await unlink(partial).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function raceWithTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => Error,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  work.catch(() => undefined);
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function readBufferWithInactivityTimeout(
+  response: DownloadResponse,
+  controller: AbortController,
+  url: string,
+  timeoutMs: number,
+): Promise<Buffer> {
+  if (!response.body) {
+    return raceWithTimeout(
+      response.arrayBuffer().then((buffer) => Buffer.from(buffer)),
+      timeoutMs,
+      () => {
+        controller.abort();
+        return new Error(`Dataset download timed out after ${timeoutMs}ms: ${url}`);
+      },
+    );
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let received = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectStall: ((error: Error) => void) | undefined;
+
+  const stallPromise = new Promise<never>((_resolve, reject) => {
+    rejectStall = reject;
+  });
+  stallPromise.catch(() => undefined);
+
+  const armTimer = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      controller.abort();
+      void reader.cancel().catch(() => undefined);
+      rejectStall?.(new Error(`Dataset stream stalled for ${timeoutMs}ms: ${url}`));
+    }, timeoutMs);
+  };
+
+  const drain = async (): Promise<Buffer> => {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, received);
+      if (value && value.byteLength > 0) {
+        armTimer();
+        received += value.byteLength;
+        chunks.push(Buffer.from(value));
+      }
+    }
+  };
+
+  armTimer();
+  const draining = drain();
+  draining.catch(() => undefined);
+  try {
+    return await Promise.race([draining, stallPromise]);
+  } catch (error) {
+    controller.abort();
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    reader.releaseLock();
+  }
+}
+
+async function fetchRequiredBytes(
+  fetcher: (url: string, init?: { signal?: AbortSignal }) => Promise<DownloadResponse>,
+  url: string,
+  options: { timeoutMs: number; retries: number; retryDelayMs: number },
+): Promise<Buffer> {
+  let last: unknown = null;
+  for (let attempt = 0; attempt <= options.retries; attempt += 1) {
+    const controller = new AbortController();
+    let response: DownloadResponse;
+    try {
+      response = await raceWithTimeout(
+        fetcher(url, { signal: controller.signal }),
+        options.timeoutMs,
+        () => {
+          controller.abort();
+          return new Error(`Dataset request timed out after ${options.timeoutMs}ms: ${url}`);
+        },
+      );
+    } catch (error) {
+      controller.abort();
+      last = error;
+      if (attempt < options.retries) {
+        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(options.retryDelayMs, attempt)));
+      }
+      continue;
+    }
+
+    if (!response.ok) {
+      const retryAfterMs = response.status === 429 || response.status === 503
+        ? parseRetryAfterMs(response.headers?.get("retry-after"))
+        : null;
+      await response.body?.cancel().catch(() => undefined);
+      const httpError = new Error(`Dataset request failed (${response.status} ${response.statusText}): ${url}`);
+      if (!isRetryableHttpStatus(response.status)) throw httpError;
+      last = httpError;
+      if (attempt < options.retries) {
+        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(options.retryDelayMs, attempt, retryAfterMs)));
+      }
+      continue;
+    }
+
+    try {
+      return await readBufferWithInactivityTimeout(response, controller, url, options.timeoutMs);
+    } catch (error) {
+      last = error;
+      if (attempt < options.retries) {
+        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(options.retryDelayMs, attempt)));
+      }
+    }
+  }
+  throw last instanceof Error ? last : new Error(`Dataset request failed: ${url}`);
 }
 
 async function sha256File(path: string): Promise<string | null> {
@@ -202,14 +350,20 @@ export async function downloadCongressionalDataset(
 ): Promise<DatasetDownloadResult> {
   const destination = resolve(options.destination);
   const revision = options.revision ?? DEFAULT_REVISION;
-  const fetcher = options.fetcher ?? ((url: string) => fetch(url));
+  const fetcher = options.fetcher ?? ((url: string, init?: { signal?: AbortSignal }) => fetch(url, init));
+  const retryOptions = {
+    timeoutMs: options.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS,
+    retries: options.retries ?? DEFAULT_DOWNLOAD_RETRIES,
+    retryDelayMs: options.retryDelayMs ?? DEFAULT_DOWNLOAD_RETRY_DELAY_MS,
+  };
   await mkdir(destination, { recursive: true });
 
-  const snapshotResponse = await fetchRequired(
+  const snapshotBytes = await fetchRequiredBytes(
     fetcher,
     datasetUrl(PUBLIC_CONGRESSIONAL_DATASET, revision, "snapshot.json"),
+    retryOptions,
   );
-  const snapshotText = await snapshotResponse.text();
+  const snapshotText = snapshotBytes.toString("utf8");
   const snapshot = parseCongressionalDatasetSnapshot(JSON.parse(snapshotText) as unknown);
   if (snapshot.dataset !== PUBLIC_CONGRESSIONAL_DATASET) {
     throw new Error(`Unexpected dataset ${snapshot.dataset}; expected ${PUBLIC_CONGRESSIONAL_DATASET}`);
@@ -235,8 +389,11 @@ export async function downloadCongressionalDataset(
       options.onProgress?.(`Verified ${file.publicPath}`);
       continue;
     }
-    const response = await fetchRequired(fetcher, datasetUrl(PUBLIC_CONGRESSIONAL_DATASET, revision, file.publicPath));
-    const content = Buffer.from(await response.arrayBuffer());
+    const content = await fetchRequiredBytes(
+      fetcher,
+      datasetUrl(PUBLIC_CONGRESSIONAL_DATASET, revision, file.publicPath),
+      retryOptions,
+    );
     if (content.length !== file.size) {
       throw new Error(`${file.publicPath} size mismatch: expected ${file.size}, received ${content.length}`);
     }
@@ -244,20 +401,13 @@ export async function downloadCongressionalDataset(
     if (actualSha256 !== file.sha256) {
       throw new Error(`${file.publicPath} checksum mismatch: expected ${file.sha256}, received ${actualSha256}`);
     }
-    const partial = `${target}.partial-${process.pid}`;
-    try {
-      await writeFile(partial, content);
-      await rename(partial, target);
-    } catch (error) {
-      await unlink(partial).catch(() => undefined);
-      throw error;
-    }
+    await writeAtomicFile(target, content);
     downloadedFiles += 1;
     bytes += content.length;
     options.onProgress?.(`Downloaded ${file.publicPath}`);
   }
 
-  await writeFile(resolve(destination, "snapshot.json"), snapshotText);
+  await writeAtomicFile(resolve(destination, "snapshot.json"), snapshotText);
   return {
     dataset: snapshot.dataset,
     destination,

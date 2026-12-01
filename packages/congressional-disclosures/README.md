@@ -81,8 +81,9 @@ anything globally. The `download --sqlite` command then:
 2. Calculates the required download and SQLite space before writing data.
 3. Downloads the published Parquet files, checking every byte count and SHA-256.
 4. Reuses files that are already present and still match their checksum.
-5. Builds a temporary SQLite database, verifies all three table counts, and only
-   then moves the finished database into place.
+5. Verifies all three SQLite table counts before publishing the snapshot. The first
+   download builds a private database. Refreshes commit in place, so clients can
+   keep their connections open.
 
 It downloads the already-built public snapshot. It does **not** rerun OCR or
 model extraction on your laptop. Use `sync` when you deliberately want to
