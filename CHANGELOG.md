@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.4 - 2026-12-01
+
+- Material comment changes on amended filings (including option strike corrections and unnumbered Senate `(Amendment)` filings) now cut a new point-in-time event version instead of being swallowed as repeats, while preferring exact transaction-field matches before one-field conflict fallbacks.
+- Non-retryable HTTP 4xx responses now fail fast on the first attempt instead of being caught and retried by the retry loop; `DEFAULT_USER_AGENT` now tracks the package version.
+- Normalization preserves and surfaces `dropped` misdated rows in `filing.failureReason` (`sanitized: ...`) and sync progress instead of silently reporting clean `ok`.
+- PTR extraction consensus and row-window voting now require agreement on normalized `amendedReportDate`.
+
 ## 2.2.3 - 2026-11-08
 
 - Senate eFD discovery and report reads use one headless Firefox session to recover from HTTP 403 responses. Install Firefox for live Senate sync. Library callers opening a Senate session should close it in a `finally` block.
