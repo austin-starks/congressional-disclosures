@@ -64,6 +64,7 @@ export class MistralOcrClient implements OcrClient {
           headers: { Authorization: `Bearer ${this.config.apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({ model: this.model, document }),
         });
+        text = await response.text();
       } catch (error) {
         lastError = error;
         if (attempt < retries) {
@@ -71,7 +72,6 @@ export class MistralOcrClient implements OcrClient {
         }
         continue;
       }
-      text = await response.text();
       if (response.ok) {
         lastError = null;
         break;

@@ -162,45 +162,83 @@ async function writeAtomicFile(target: string, content: string | Uint8Array): Pr
   }
 }
 
-async function readBufferWithInactivityTimeout(response: DownloadResponse, timeoutMs: number): Promise<Buffer> {
+async function raceWithTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => Error,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  work.catch(() => undefined);
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function readBufferWithInactivityTimeout(
+  response: DownloadResponse,
+  controller: AbortController,
+  url: string,
+  timeoutMs: number,
+): Promise<Buffer> {
   if (!response.body) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        response.arrayBuffer().then((buffer) => Buffer.from(buffer)),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Dataset download timed out after ${timeoutMs}ms`)), timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+    return raceWithTimeout(
+      response.arrayBuffer().then((buffer) => Buffer.from(buffer)),
+      timeoutMs,
+      () => {
+        controller.abort();
+        return new Error(`Dataset download timed out after ${timeoutMs}ms: ${url}`);
+      },
+    );
   }
   const reader = response.body.getReader();
   const chunks: Buffer[] = [];
   let received = 0;
-  try {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectStall: ((error: Error) => void) | undefined;
+
+  const stallPromise = new Promise<never>((_resolve, reject) => {
+    rejectStall = reject;
+  });
+  stallPromise.catch(() => undefined);
+
+  const armTimer = (): void => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      controller.abort();
+      void reader.cancel().catch(() => undefined);
+      rejectStall?.(new Error(`Dataset stream stalled for ${timeoutMs}ms: ${url}`));
+    }, timeoutMs);
+  };
+
+  const drain = async (): Promise<Buffer> => {
     while (true) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let result: ReadableStreamReadResult<Uint8Array>;
-      try {
-        result = await Promise.race([
-          reader.read(),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`Dataset stream stalled for ${timeoutMs}ms`)), timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, received);
+      if (value && value.byteLength > 0) {
+        armTimer();
+        received += value.byteLength;
+        chunks.push(Buffer.from(value));
       }
-      if (result.done) break;
-      received += result.value.byteLength;
-      chunks.push(Buffer.from(result.value));
     }
-    return Buffer.concat(chunks, received);
+  };
+
+  armTimer();
+  const draining = drain();
+  draining.catch(() => undefined);
+  try {
+    return await Promise.race([draining, stallPromise]);
   } catch (error) {
+    controller.abort();
     await reader.cancel().catch(() => undefined);
     throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    reader.releaseLock();
   }
 }
 
@@ -211,10 +249,19 @@ async function fetchRequiredBytes(
 ): Promise<Buffer> {
   let last: unknown = null;
   for (let attempt = 0; attempt <= options.retries; attempt += 1) {
+    const controller = new AbortController();
     let response: DownloadResponse;
     try {
-      response = await fetcher(url, { signal: AbortSignal.timeout(options.timeoutMs) });
+      response = await raceWithTimeout(
+        fetcher(url, { signal: controller.signal }),
+        options.timeoutMs,
+        () => {
+          controller.abort();
+          return new Error(`Dataset request timed out after ${options.timeoutMs}ms: ${url}`);
+        },
+      );
     } catch (error) {
+      controller.abort();
       last = error;
       if (attempt < options.retries) {
         await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(options.retryDelayMs, attempt)));
@@ -237,7 +284,7 @@ async function fetchRequiredBytes(
     }
 
     try {
-      return await readBufferWithInactivityTimeout(response, options.timeoutMs);
+      return await readBufferWithInactivityTimeout(response, controller, url, options.timeoutMs);
     } catch (error) {
       last = error;
       if (attempt < options.retries) {

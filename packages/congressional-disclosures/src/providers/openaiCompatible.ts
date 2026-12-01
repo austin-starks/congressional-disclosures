@@ -50,6 +50,7 @@ export class OpenAiCompatibleCompletionClient implements CompletionClient {
           },
           body: JSON.stringify(request.body),
         });
+        body = await response.text();
       } catch (error) {
         lastError = error;
         if (attempt < retries) {
@@ -57,7 +58,6 @@ export class OpenAiCompatibleCompletionClient implements CompletionClient {
         }
         continue;
       }
-      body = await response.text();
       if (response.ok) {
         lastError = null;
         break;

@@ -70,4 +70,53 @@ describe("provider HTTP retry behavior", () => {
     await expect(client.complete({ model: "test-model", body: { messages: [] } })).rejects.toThrow(/Completion API 401/);
     expect(authFailFetch).toHaveBeenCalledTimes(1);
   });
+
+  test("MistralOcrClient retries when reading the response body fails mid-transfer", async () => {
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => {
+            throw new Error("socket hang up during body read");
+          },
+        } as unknown as Response;
+      }
+      return new Response(JSON.stringify({ pages: [{ markdown: "recovered" }] }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new MistralOcrClient({ apiKey: "test-key", retries: 2, retryDelayMs: 1 });
+    const result = await client.readImage(PNG_HEADER, "page-body-retry");
+    expect(result.markdown).toBe("recovered");
+    expect(calls).toBe(2);
+  });
+
+  test("OpenAiCompatibleCompletionClient retries when reading the response body fails mid-transfer", async () => {
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => {
+            throw new Error("aborted mid-body");
+          },
+        } as unknown as Response;
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: "{\"ok\":true}" } }],
+        usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 2, retryDelayMs: 1 });
+    const result = await client.complete({ model: "test-model", body: { messages: [] } });
+    expect(result.usage).toEqual({ promptTokens: 4, completionTokens: 2, totalTokens: 6 });
+    expect(calls).toBe(2);
+  });
 });
