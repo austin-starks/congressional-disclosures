@@ -275,6 +275,17 @@ describe("congress-legislators files", () => {
     }
   });
 
+  test("rejects non-finite retry budgets before fetching", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congress-legislators-budget-"));
+    const fetcher = jest.fn(async () => { throw new Error("unexpected request"); });
+    try {
+      await expect(loadLegislators({ cacheDir: directory, commit, fetcher, retries: Number.NaN })).rejects.toThrow(/non-negative integer/);
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   test("fails permanently rejected commit lookups after a single attempt", async () => {
     const directory = await mkdtemp(join(tmpdir(), "congress-legislators-permanent-"));
     const fetcher = jest.fn(async () => new Response(null, { status: 404 }));

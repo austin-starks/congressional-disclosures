@@ -45,6 +45,7 @@ async function fetchWithTimeoutAndRetry<T>(
 ): Promise<T> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_LEGISLATORS_TIMEOUT_MS;
   const retries = options?.retries ?? DEFAULT_LEGISLATORS_RETRIES;
+  if (!Number.isSafeInteger(retries) || retries < 0) throw new Error("Legislator request retries must be a non-negative integer");
   const retryDelayMs = options?.retryDelayMs ?? DEFAULT_LEGISLATORS_RETRY_DELAY_MS;
   for (let attempt = 0; ; attempt += 1) {
     let response: Awaited<ReturnType<LegislatorsFetch>> | undefined;
