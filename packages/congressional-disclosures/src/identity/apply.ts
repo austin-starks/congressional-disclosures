@@ -10,6 +10,7 @@ export type IdentifiedTradeRow = Identified<PoliticalTradeRow>;
 export interface IdentifiedFilingRows {
   filing: IdentifiedFilingRow;
   trades: IdentifiedTradeRow[];
+  dropped?: string[];
 }
 
 function docKey(row: Pick<PoliticalFilingRow, "chamber" | "docId">): string {
@@ -57,5 +58,9 @@ export function identifyPoliticalRows(
 /** Identify one freshly extracted filing and its trades. */
 export function identifyFilingRows(rows: PoliticalFilingRows, resolver: MemberResolver): IdentifiedFilingRows {
   const identity = resolver.resolve(rows.filing);
-  return { filing: withIdentity(rows.filing, identity), trades: rows.trades.map((trade) => withIdentity(trade, identity)) };
+  return {
+    filing: withIdentity(rows.filing, identity),
+    trades: rows.trades.map((trade) => withIdentity(trade, identity)),
+    ...(rows.dropped !== undefined ? { dropped: rows.dropped } : {}),
+  };
 }

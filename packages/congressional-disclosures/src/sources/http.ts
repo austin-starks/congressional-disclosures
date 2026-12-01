@@ -1,30 +1,54 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+function packageVersion(): string {
+  try {
+    const raw = JSON.parse(readFileSync(join(__dirname, "..", "..", "package.json"), "utf8")) as { version?: unknown };
+    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "2.2.3";
+  } catch {
+    return "2.2.3";
+  }
+}
+
+export const DEFAULT_USER_AGENT = `congressional-disclosures/${packageVersion()}`;
+
 export interface HttpOptions {
   timeoutMs?: number;
   retries?: number;
+  retryDelayMs?: number;
   headers?: Readonly<Record<string, string>>;
   acceptedStatuses?: readonly number[];
   maxBytes?: number;
 }
 
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
 export async function fetchWithRetry(url: string, init: RequestInit = {}, options: HttpOptions = {}): Promise<Response> {
   const retries = options.retries ?? 4;
+  const retryDelayMs = options.retryDelayMs ?? 500;
   let last: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let response: Response;
     try {
-      const response = await fetch(url, {
+      response = await fetch(url, {
         ...init,
         signal: AbortSignal.timeout(options.timeoutMs ?? 120_000),
-        headers: { "User-Agent": "congressional-disclosures/0.2", ...options.headers, ...init.headers },
+        headers: { "User-Agent": DEFAULT_USER_AGENT, ...options.headers, ...init.headers },
       });
-      if (response.ok || options.acceptedStatuses?.includes(response.status)) return response;
-      if (response.status === 404 || response.status < 500 && response.status !== 429) {
-        throw new Error(`${response.status} ${response.statusText} from ${url}`);
-      }
-      last = new Error(`${response.status} ${response.statusText} from ${url}`);
     } catch (error) {
       last = error;
+      if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * 2 ** attempt));
+      continue;
     }
-    if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
+
+    if (response.ok || options.acceptedStatuses?.includes(response.status)) return response;
+    await response.body?.cancel().catch(() => undefined);
+    const httpError = new Error(`${response.status} ${response.statusText} from ${url}`);
+    if (!isRetryableStatus(response.status)) throw httpError;
+    last = httpError;
+    if (attempt < retries) await new Promise((resolve) => setTimeout(resolve, retryDelayMs * 2 ** attempt));
   }
   throw last instanceof Error ? last : new Error(`Request failed: ${url}`);
 }

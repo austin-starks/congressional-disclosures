@@ -56,7 +56,40 @@ describe("ptrConsensus", () => {
     expect(ptrDocumentSignature(read("a", [row(), row()]))).not.toBe(base);
     expect(ptrDocumentSignature(read("a", [row()], { nonTransactionRows: [1] }))).not.toBe(base);
     expect(ptrDocumentSignature(read("a", [row()], { continuationRows: [3] }))).not.toBe(base);
+    expect(
+      ptrDocumentSignature(read("a", [row()], { amendedReportDate: "11/8/24", amendedReportDateIso: "2024-11-08" }))
+    ).toBe(
+      ptrDocumentSignature(read("a", [row()], { amendedReportDate: "11/08/2024", amendedReportDateIso: "2024-11-08" }))
+    );
+    expect(
+      ptrDocumentSignature(read("a", [row()], { amendedReportDate: "11/08/2024", amendedReportDateIso: "2024-11-08" }))
+    ).not.toBe(
+      ptrDocumentSignature(read("a", [row()], { amendedReportDate: "11/09/2024", amendedReportDateIso: "2024-11-09" }))
+    );
+    expect(
+      ptrDocumentSignature(read("a", [row()], { amendedReportDate: "11/08/2024", amendedReportDateIso: "2024-11-08" }))
+    ).not.toBe(base);
+    expect(
+      ptrDocumentSignature(read("a", [row()], { amendedReportDate: "11/08/2024", amendedReportDateIso: null }))
+    ).not.toBe(base);
     expect(ptrDocumentSignature(read("a", [row()], { error: "OCR row coverage: rows not accounted for: R3" }))).toBeNull();
+  });
+
+  it("does not agree when reads disagree on amendedReportDate and arbitrates with a third read", () => {
+    const first = new Map([
+      ["amend", read("amend", [row()], { amendedReportDate: "11/08/2024", amendedReportDateIso: "2024-11-08" })],
+    ]);
+    const second = new Map([
+      ["amend", read("amend", [row()], { amendedReportDate: "11/09/2024", amendedReportDateIso: "2024-11-09" })],
+    ]);
+    expect(idsNeedingThirdRead(["amend"], first, second)).toEqual(["amend"]);
+
+    const third = new Map([
+      ["amend", read("amend", [row()], { amendedReportDate: "11/09/2024", amendedReportDateIso: "2024-11-09" })],
+    ]);
+    const [decision] = decidePtrConsensus(["amend"], [first, second, third]);
+    expect(decision!.outcome).toBe("arbitrated");
+    expect(decision!.result.amendedReportDateIso).toBe("2024-11-09");
   });
 
   it("accepts agreeing reads, arbitrates a disagreement, and fails when no two agree", () => {
@@ -180,6 +213,32 @@ describe("ptrConsensus", () => {
       ]);
       expect(decision!.outcome).toBe("failed");
       expect(decision!.result.error).toBe("no two of 3 extraction reads agreed");
+    });
+
+    it("requires consensus on amendedReportDate during row-window voting", () => {
+      const [agreed] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [p4, s5, b6], { amendedReportDate: "11/08/2024", amendedReportDateIso: "2024-11-08" })),
+          once(read("w", [p4, row({ transaction_type_code: "P", ocr_rows: [5] }), b6], { amendedReportDate: "11/09/2024", amendedReportDateIso: "2024-11-09" })),
+          once(read("w", [row({ amount_low: 15001, amount_high: 50000, ocr_rows: [4] }), s5, row({ ocr_rows: [6] })], { amendedReportDate: "11/09/2024", amendedReportDateIso: "2024-11-09" })),
+        ],
+        windows
+      );
+      expect(agreed!.outcome).toBe("arbitrated");
+      expect(agreed!.result.amendedReportDateIso).toBe("2024-11-09");
+
+      const [disagreed] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [p4, s5, b6], { amendedReportDate: "11/08/2024", amendedReportDateIso: "2024-11-08" })),
+          once(read("w", [p4, row({ transaction_type_code: "P", ocr_rows: [5] }), b6], { amendedReportDate: "11/09/2024", amendedReportDateIso: "2024-11-09" })),
+          once(read("w", [row({ amount_low: 15001, amount_high: 50000, ocr_rows: [4] }), s5, row({ ocr_rows: [6] })], { amendedReportDate: null, amendedReportDateIso: null })),
+        ],
+        windows
+      );
+      expect(disagreed!.outcome).toBe("failed");
+      expect(disagreed!.result.error).toContain("amendedReportDate");
     });
   });
 });

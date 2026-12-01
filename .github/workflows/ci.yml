@@ -22,6 +22,7 @@ jobs:
       - name: Install PDF and OCR tools
         run: sudo apt-get update && sudo apt-get install -y poppler-utils tesseract-ocr
       - run: npm ci
+      - run: npm run lint
       - run: npm run typecheck
       - run: npm test
       - run: npm audit --omit=dev --audit-level=high
