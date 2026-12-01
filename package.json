@@ -59,6 +59,8 @@
     "packages/congressional-disclosures/dist",
     "backfill.js",
     "backfill.d.ts",
+    "dataset.js",
+    "dataset.d.ts",
     "extraction.js",
     "extraction.d.ts",
     "integrity.js",

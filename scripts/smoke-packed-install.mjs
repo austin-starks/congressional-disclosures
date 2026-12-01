@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,12 +55,14 @@ try {
   const tables = {};
   for (const table of tableNames) {
     const publicPath = `data/${table}/2026.parquet`;
+    const filePath = join(fixtureRoot, publicPath);
+    const sha256 = createHash("sha256").update(await readFile(filePath)).digest("hex");
     tables[table] = {
       rows: 1,
       years: [2026],
       manifests: [{
         year: 2026,
-        files: [{ publicPath, size: (await stat(join(fixtureRoot, publicPath))).size, sha256: "0".repeat(64) }],
+        files: [{ publicPath, size: (await stat(filePath)).size, sha256 }],
       }],
     };
   }

@@ -57,6 +57,47 @@ describe("senateEfdClient", () => {
     await session.close();
   });
 
+  it("stops pagination once recordsTotal is reached without requesting extra pages", async () => {
+    const session = await openSession();
+    const row = ["First", "Last", "Name", `<a href="${reportPath}">PTR</a>`, "10/23/2026"];
+    evaluate.mockResolvedValueOnce(response("/search/report/data/", JSON.stringify({
+      recordsTotal: 100,
+      data: Array.from({ length: 100 }, () => row),
+    })));
+    expect(await session.searchPeriodicTransactionReports("10/01/2026")).toHaveLength(100);
+    // 1 evaluate call for CSRF cookie check during open() + 1 search request.
+    expect(evaluate).toHaveBeenCalledTimes(2);
+    await session.close();
+  });
+
+  it("fails loudly if pagination repeats a full page without progress", async () => {
+    const session = await openSession();
+    const row = ["First", "Last", "Name", `<a href="${reportPath}">PTR</a>`, "10/23/2026"];
+    const fullPage = response("/search/report/data/", JSON.stringify({
+      data: Array.from({ length: 100 }, () => row),
+    }));
+    evaluate.mockResolvedValueOnce(fullPage);
+    evaluate.mockResolvedValueOnce(fullPage);
+    await expect(session.searchPeriodicTransactionReports("10/01/2026")).rejects.toThrow(/repeated a page/);
+    await session.close();
+  });
+
+  it("enforces the defensive maxPages limit", async () => {
+    const session = await openSession();
+    const makePage = (pageNum: number) => response("/search/report/data/", JSON.stringify({
+      data: Array.from({ length: 100 }, (_, i) => [
+        "First", "Last", "Name",
+        `<a href="/search/view/ptr/${String(pageNum).padStart(8, "0")}-1111-1111-1111-${String(i).padStart(12, "0")}/">PTR</a>`,
+        "10/23/2026",
+      ]),
+    }));
+    evaluate.mockResolvedValueOnce(makePage(1));
+    evaluate.mockResolvedValueOnce(makePage(2));
+    await expect(session.searchPeriodicTransactionReports("10/01/2026", { maxPages: 2 }))
+      .rejects.toThrow(/exceeded 2 pages/);
+    await session.close();
+  });
+
   it("rejects paper media URLs outside the official Senate hosts before fetching", async () => {
     await expect(fetchSenateMedia("https://example.com/filing.gif")).rejects.toThrow(
       "Untrusted Senate media URL",

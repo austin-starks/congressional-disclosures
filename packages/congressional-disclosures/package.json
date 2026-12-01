@@ -73,6 +73,8 @@
     "dist",
     "backfill.js",
     "backfill.d.ts",
+    "dataset.js",
+    "dataset.d.ts",
     "extraction.js",
     "extraction.d.ts",
     "integrity.js",
@@ -103,6 +105,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "lint": "node ../../scripts/lint-source.mjs",
     "prepublishOnly": "npm run build && node ../../scripts/verify-release-layout.mjs",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
     "test": "jest"

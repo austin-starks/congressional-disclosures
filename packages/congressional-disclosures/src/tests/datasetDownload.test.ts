@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -74,5 +74,66 @@ describe("public dataset download", () => {
     const files = [{ publicPath: "data/a.parquet", size: 100, sha256: "a".repeat(64) }];
     expect(datasetDownloadPlan("/tmp/data", files, 99).enoughSpace).toBe(false);
     expect(datasetDownloadPlan("/tmp/data", files, 100).enoughSpace).toBe(true);
+  });
+
+  test("retries transient 429/503 responses and leaves no partial temp files", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "congressional-dataset-retry-"));
+    const content = Buffer.from("parquet fixture");
+    const snapshot = snapshotFor(content);
+    let fileAttempts = 0;
+    const fetcher = jest.fn(async (url: string) => {
+      if (url.endsWith("snapshot.json")) return new Response(JSON.stringify(snapshot));
+      fileAttempts += 1;
+      if (fileAttempts === 1) return new Response("rate limited", { status: 429, headers: { "retry-after": "0" } });
+      if (fileAttempts === 2) return new Response("unavailable", { status: 503 });
+      return new Response(content);
+    });
+
+    const result = await downloadCongressionalDataset({ destination, fetcher, retryDelayMs: 1 });
+    expect(result.downloadedFiles).toBe(1);
+    expect(fileAttempts).toBe(3);
+    const rootEntries = await readdir(destination);
+    expect(rootEntries.some((entry) => entry.includes(".partial-"))).toBe(false);
+    const dataEntries = await readdir(join(destination, "data/political_trade_events"));
+    expect(dataEntries).toEqual(["2026.parquet"]);
+  });
+
+  test("fails immediately without retrying on 404 responses", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "congressional-dataset-404-"));
+    const fetcher = jest.fn(async () => new Response("missing", { status: 404, statusText: "Not Found" }));
+    await expect(downloadCongressionalDataset({ destination, fetcher, retries: 3, retryDelayMs: 1 }))
+      .rejects.toThrow(/404/);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  test("aborts and retries a stalled response stream after the inactivity timeout", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "congressional-dataset-stall-"));
+    const content = Buffer.from("recovered parquet");
+    const snapshot = snapshotFor(content);
+    let fileAttempts = 0;
+    const fetcher = jest.fn(async (url: string) => {
+      if (url.endsWith("snapshot.json")) return new Response(JSON.stringify(snapshot));
+      fileAttempts += 1;
+      if (fileAttempts === 1) {
+        const stalledStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+          },
+        });
+        return new Response(stalledStream, { status: 200 });
+      }
+      return new Response(content);
+    });
+
+    const result = await downloadCongressionalDataset({
+      destination,
+      fetcher,
+      timeoutMs: 30,
+      retries: 2,
+      retryDelayMs: 1,
+    });
+    expect(result.downloadedFiles).toBe(1);
+    expect(fileAttempts).toBe(2);
+    expect(await readFile(join(destination, "data/political_trade_events/2026.parquet"))).toEqual(content);
   });
 });

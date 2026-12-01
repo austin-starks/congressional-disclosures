@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -233,6 +233,57 @@ describe("congress-legislators files", () => {
 
       await rm(join(directory, "latest"));
       await expect(loadLegislators({ cacheDir: directory, fetcher: offline })).rejects.toThrow(/nothing is cached/);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects malformed or path-traversal commit SHAs before filesystem read or GitHub fetch", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congress-legislators-sha-"));
+    const fetcher = jest.fn<ReturnType<LegislatorsFetch>, Parameters<LegislatorsFetch>>();
+    try {
+      for (const badCommit of ["../outside", "73e2fcd", "HEAD", "z".repeat(40)]) {
+        await expect(loadLegislators({ cacheDir: directory, commit: badCommit, fetcher }))
+          .rejects.toThrow(/full SHA/);
+      }
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("retries transient GitHub errors with AbortSignal and writes cache files atomically", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congress-legislators-retry-"));
+    let currentAttempts = 0;
+    const seenSignals: Array<AbortSignal | undefined> = [];
+    const fetcher: LegislatorsFetch = async (url, init) => {
+      seenSignals.push(init?.signal);
+      if (url.endsWith("legislators-current.json")) {
+        currentAttempts += 1;
+        if (currentAttempts === 1) {
+          return { ok: false, status: 503, arrayBuffer: async () => new ArrayBuffer(0), json: async () => ({}) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => Uint8Array.from(current).buffer,
+          json: async () => JSON.parse(current.toString("utf8")),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Uint8Array.from(historical).buffer,
+        json: async () => [],
+      };
+    };
+    try {
+      const snapshot = await loadLegislators({ cacheDir: directory, commit, fetcher, retryDelayMs: 1 });
+      expect(snapshot.commit).toBe(commit);
+      expect(currentAttempts).toBe(2);
+      expect(seenSignals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+      const entries = await readdir(join(directory, commit));
+      expect(entries.sort()).toEqual(["legislators-current.json", "legislators-historical.json"]);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 
 import type { RawDisclosureSource } from "../lake/normalize";
@@ -45,7 +45,14 @@ export class LocalCache {
   async writeJson(key: string, value: Record<string, unknown>): Promise<void> {
     const target = this.path("responses", key);
     await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, JSON.stringify(value));
+    const partial = `${target}.partial-${process.pid}-${randomUUID()}`;
+    try {
+      await writeFile(partial, JSON.stringify(value));
+      await rename(partial, target);
+    } catch (error) {
+      await unlink(partial).catch(() => undefined);
+      throw error;
+    }
   }
 
   async archive(bytes: Buffer, sourceUrl: string, sourceName: string): Promise<RawDisclosureSource> {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -121,5 +122,119 @@ describe("public dataset SQLite materialization", () => {
 
   test("budgets for SQLite expansion instead of reporting only compressed Parquet bytes", async () => {
     expect(estimateDatasetSqliteBytes(fixtureSnapshot())).toBe(256_000_000);
+  });
+
+  test("removes stale WAL and SHM sidecar files when replacing an existing database", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-wal-"));
+    const database = join(directory, "congressional.sqlite");
+    await writeFile(database, "stale db");
+    await writeFile(`${database}-wal`, "stale wal");
+    await writeFile(`${database}-shm`, "stale shm");
+
+    await materializeCongressionalDatasetSqlite({
+      datasetDirectory: directory,
+      databasePath: database,
+      snapshot: fixtureSnapshot(),
+      readParquetFile: readFixtureParquet,
+    });
+
+    await expect(stat(`${database}-wal`)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(`${database}-shm`)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("rejects unsupported owner values in trade and event rows", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-owner-"));
+    await expect(materializeCongressionalDatasetSqlite({
+      datasetDirectory: directory,
+      databasePath: join(directory, "bad-trade-owner.sqlite"),
+      snapshot: fixtureSnapshot(),
+      readParquetFile: async (path) => {
+        if (path.includes("political_trades")) return [{ ...trade, owner: "invalid_owner" }];
+        return readFixtureParquet(path);
+      },
+    })).rejects.toThrow(/owner has unsupported value invalid_owner/);
+
+    await expect(materializeCongressionalDatasetSqlite({
+      datasetDirectory: directory,
+      databasePath: join(directory, "bad-event-owner.sqlite"),
+      snapshot: fixtureSnapshot(),
+      readParquetFile: async (path) => {
+        if (path.includes("political_trade_events")) return [{ ...event, owner: "bad_owner" }];
+        return readFixtureParquet(path);
+      },
+    })).rejects.toThrow(/owner has unsupported value bad_owner/);
+  });
+
+  test("verifies on-disk Parquet SHA-256 checksums before materializing", async () => {
+    const fixtureRoot = join(__dirname, "fixtures", "public-dataset");
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-sha-"));
+    const validTables: CongressionalDatasetSnapshot["tables"] = {};
+    for (const table of TABLES) {
+      const publicPath = `data/${table}/2026.parquet`;
+      const fullPath = join(fixtureRoot, publicPath);
+      const bytes = await readFile(fullPath);
+      validTables[table] = {
+        rows: 1,
+        years: [2026],
+        manifests: [{
+          year: 2026,
+          files: [{
+            publicPath,
+            size: bytes.length,
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+          }],
+        }],
+      };
+    }
+    const validSnapshot: CongressionalDatasetSnapshot = {
+      ...fixtureSnapshot(),
+      tables: validTables,
+    };
+
+    const ok = await materializeCongressionalDatasetSqlite({
+      datasetDirectory: fixtureRoot,
+      databasePath: join(directory, "valid.sqlite"),
+      snapshot: validSnapshot,
+      readParquetFile: readFixtureParquet,
+      verifyChecksums: true,
+    });
+    expect(ok).toMatchObject({ filings: 1, trades: 1, events: 1 });
+
+    const badSnapshot: CongressionalDatasetSnapshot = {
+      ...validSnapshot,
+      tables: {
+        ...validTables,
+        political_trades: {
+          ...validTables.political_trades!,
+          manifests: [{
+            year: 2026,
+            files: [{
+              ...validTables.political_trades!.manifests[0]!.files[0]!,
+              sha256: "f".repeat(64),
+            }],
+          }],
+        },
+      },
+    };
+    const readSpy = jest.fn(readFixtureParquet);
+    await expect(materializeCongressionalDatasetSqlite({
+      datasetDirectory: fixtureRoot,
+      databasePath: join(directory, "bad.sqlite"),
+      snapshot: badSnapshot,
+      readParquetFile: readSpy,
+      verifyChecksums: true,
+    })).rejects.toThrow(/checksum mismatch/);
+    expect(readSpy).not.toHaveBeenCalledWith(expect.stringContaining("political_trades"));
+  });
+
+  test("accumulates >130,000 rows from one shard without overflowing the call stack", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-large-"));
+    const largeShard = Array.from({ length: 130_000 }, () => filing);
+    await expect(materializeCongressionalDatasetSqlite({
+      datasetDirectory: directory,
+      databasePath: join(directory, "large.sqlite"),
+      snapshot: fixtureSnapshot(),
+      readParquetFile: async (path) => path.includes("political_filings") ? largeShard : readFixtureParquet(path),
+    })).rejects.toThrow(/row count mismatch: snapshot declares 1, Parquet contains 130000/);
   });
 });

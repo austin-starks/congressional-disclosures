@@ -53,6 +53,12 @@ describe("ptrConsensus", () => {
     expect(ptrDocumentSignature(read("a", [row({ partial_sale: true })]))).not.toBe(
       ptrDocumentSignature(read("a", [row({ partial_sale: false })]))
     );
+    expect(ptrDocumentSignature(read("a", [row({ filing_status: "Amended" })]))).not.toBe(
+      ptrDocumentSignature(read("a", [row({ filing_status: "New" })]))
+    );
+    expect(ptrDocumentSignature(read("a", [row({ filing_status: "Amended" })]))).toBe(
+      ptrDocumentSignature(read("a", [row({ filing_status: "amended" })]))
+    );
     expect(ptrDocumentSignature(read("a", [row(), row()]))).not.toBe(base);
     expect(ptrDocumentSignature(read("a", [row()], { nonTransactionRows: [1] }))).not.toBe(base);
     expect(ptrDocumentSignature(read("a", [row()], { continuationRows: [3] }))).not.toBe(base);
@@ -116,6 +122,29 @@ describe("ptrConsensus", () => {
     expect(decisions[1]!.result.rows[0]!.transaction_type_code).toBe("S");
     expect(decisions[2]!.result.error).toBe("no two of 3 extraction reads agreed");
     expect(decisions[3]!.result.error).toBe("first two extraction reads disagreed and no later read ran");
+  });
+
+  it("preserves non-empty transaction_description option comments when one agreeing read misses them", () => {
+    const first = new Map([
+      ["opt", read("opt", [row({ transaction_description: null })])],
+    ]);
+    const second = new Map([
+      ["opt", read("opt", [row({ transaction_description: "50 NVDA Dec 2024 $120 calls" })])],
+    ]);
+    const [agreed] = decidePtrConsensus(["opt"], [first, second]);
+    expect(agreed!.outcome).toBe("agreed");
+    expect(agreed!.result.rows[0]!.transaction_description).toBe("50 NVDA Dec 2024 $120 calls");
+
+    const third = new Map([
+      ["arb", read("arb", [row({ transaction_type_code: "S", transaction_description: null })])],
+    ]);
+    const [arbitrated] = decidePtrConsensus(["arb"], [
+      new Map([["arb", read("arb", [row({ transaction_type_code: "P" })])]]),
+      new Map([["arb", read("arb", [row({ transaction_type_code: "S", transaction_description: "Sold 100 AAPL $200 puts exp 01/17/25" })])]]),
+      third,
+    ]);
+    expect(arbitrated!.outcome).toBe("arbitrated");
+    expect(arbitrated!.result.rows[0]!.transaction_description).toBe("Sold 100 AAPL $200 puts exp 01/17/25");
   });
 
   it("lets a later read decide by agreeing with any earlier read", () => {
@@ -239,6 +268,24 @@ describe("ptrConsensus", () => {
       );
       expect(disagreed!.outcome).toBe("failed");
       expect(disagreed!.result.error).toContain("amendedReportDate");
+    });
+
+    it("preserves non-empty transaction_description during row-window voting", () => {
+      const [decision] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [row({ ocr_rows: [4], transaction_description: null }), s5, b6])),
+          once(read("w", [
+            row({ ocr_rows: [4], transaction_description: "20 MSFT $400 calls exp 06/20/25" }),
+            row({ transaction_type_code: "P", ocr_rows: [5] }),
+            b6,
+          ])),
+          once(read("w", [row({ amount_low: 15001, amount_high: 50000, ocr_rows: [4] }), s5, row({ ocr_rows: [6] })])),
+        ],
+        windows
+      );
+      expect(decision!.outcome).toBe("arbitrated");
+      expect(decision!.result.rows[0]!.transaction_description).toBe("20 MSFT $400 calls exp 06/20/25");
     });
   });
 });

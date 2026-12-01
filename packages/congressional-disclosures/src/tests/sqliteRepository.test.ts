@@ -184,4 +184,25 @@ describe("SQLitePoliticalRepository", () => {
       await repo.close();
     }
   });
+
+  test("configures busy_timeout and always closes the handle even if checkpointing fails", async () => {
+    const repo = repository("busy-timeout");
+    const rawDb = (repo as unknown as {
+      db: {
+        prepare: (sql: string) => { get: () => Record<string, unknown> };
+        exec: (sql: string) => void;
+        close: () => void;
+      };
+    }).db;
+    expect(rawDb.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+
+    const originalExec = rawDb.exec.bind(rawDb);
+    const closeSpy = jest.spyOn(rawDb, "close");
+    jest.spyOn(rawDb, "exec").mockImplementation((sql: string) => {
+      if (sql.includes("wal_checkpoint")) throw new Error("simulated checkpoint failure");
+      originalExec(sql);
+    });
+    await expect(repo.close()).rejects.toThrow("simulated checkpoint failure");
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });

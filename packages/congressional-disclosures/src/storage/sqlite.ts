@@ -15,6 +15,7 @@ import type {
 import type { PoliticalRepository } from "./repository";
 
 const SCHEMA = `
+PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
@@ -348,8 +349,11 @@ export class SQLitePoliticalRepository implements PoliticalRepository {
   }
 
   async close(): Promise<void> {
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    this.db.exec("PRAGMA journal_mode = DELETE");
-    this.db.close();
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      this.db.exec("PRAGMA journal_mode = DELETE");
+    } finally {
+      this.db.close();
+    }
   }
 }

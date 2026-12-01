@@ -342,4 +342,71 @@ describe("syncPoliticalDisclosures", () => {
       await repository.close();
     }
   }, 60_000);
+
+  test("dry run honors total maxFilings across both chambers", async () => {
+    const repository = new SQLitePoliticalRepository(dbPath("dry-max"));
+    const senateSearch = jest.fn(async () => [SENATE_ROW]);
+    try {
+      const summary = await syncPoliticalDisclosures({
+        resolver: testResolver(),
+        repository,
+        cache: new LocalCache(cachePath("dry-max")),
+        sinceYear: 2024,
+        chamber: "both",
+        maxFilings: 2,
+        acceptSenateTerms: true,
+        dryRun: true,
+        now: NOW,
+        sources: {
+          house: houseSource({ count: 0 }),
+          senate: {
+            search: senateSearch,
+            fetchReportHtml: async () => SENATE_HTML,
+            fetchMedia: async () => { throw new Error("unexpected media fetch"); },
+          },
+        },
+      });
+      expect(summary.planned).toBe(2);
+      expect(summary.processed).toBe(0);
+      expect(senateSearch).not.toHaveBeenCalled();
+    } finally {
+      await repository.close();
+    }
+  });
+
+  test("counts failed House downloads toward processed and maxFilings across chambers", async () => {
+    const repository = new SQLitePoliticalRepository(dbPath("failed-max"));
+    const senateSearch = jest.fn(async () => [SENATE_ROW]);
+    try {
+      const summary = await syncPoliticalDisclosures({
+        resolver: testResolver(),
+        repository,
+        cache: new LocalCache(cachePath("failed-max")),
+        completion: new ScriptedCompletion({}),
+        sinceYear: 2024,
+        chamber: "both",
+        maxFilings: 2,
+        acceptSenateTerms: true,
+        now: NOW,
+        sources: {
+          house: {
+            fetchIndexZip: houseIndexZip,
+            fetchPdf: async () => { throw new Error("download failed"); },
+          },
+          senate: {
+            search: senateSearch,
+            fetchReportHtml: async () => SENATE_HTML,
+            fetchMedia: async () => { throw new Error("unexpected media fetch"); },
+          },
+        },
+      });
+      expect(summary.planned).toBe(2);
+      expect(summary.processed).toBe(2);
+      expect(summary.failed).toBe(2);
+      expect(summary.succeeded).toBe(0);
+      expect(senateSearch).not.toHaveBeenCalled();
+    } finally {
+      await repository.close();
+    }
+  });
 });

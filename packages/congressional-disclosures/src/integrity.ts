@@ -183,7 +183,7 @@ function allFilings(filings: readonly LakeFiling[]): Map<string, LakeFiling> {
 }
 
 function tradeIndex(trades: readonly LakeTrade[]): Map<string, LakeTrade> {
-  return new Map(trades.map((row) => [tradeKey(row.docId, row.rowIndex), row]));
+  return new Map(trades.map((row) => [`${row.chamber}:${tradeKey(row.docId, row.rowIndex)}`, row]));
 }
 
 /** Index identities with no published filing row. */
@@ -263,7 +263,7 @@ export function invalidContributorRowIds(
       continue;
     }
     for (const id of parsed) {
-      if (!known.has(id)) broken.push(`${event.eventId}: missing trade ${id}`);
+      if (!known.has(`${event.chamber}:${id}`)) broken.push(`${event.eventId}: missing trade ${id}`);
     }
   }
   return broken.sort();

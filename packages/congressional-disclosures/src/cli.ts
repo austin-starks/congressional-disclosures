@@ -11,7 +11,7 @@ import {
   type DatasetSqlitePlan,
 } from "./dataset";
 import { isHelpRequest } from "./cliArgs";
-import { commandAvailable } from "./runtime/poppler";
+import { collectDoctorChecks } from "./doctor";
 import { MistralOcrClient } from "./providers/mistralOcr";
 import { OpenAiCompatibleCompletionClient } from "./providers/openaiCompatible";
 import { loadLegislators } from "./identity/legislators";
@@ -87,15 +87,7 @@ Environment:
 }
 
 async function doctor(): Promise<number> {
-  const checks = {
-    node: process.versions.node,
-    pdftotext: await commandAvailable("pdftotext"),
-    pdftocairo: await commandAvailable("pdftocairo"),
-    pdftoppm: await commandAvailable("pdftoppm"),
-    tesseract: await commandAvailable("tesseract"),
-    openrouterKey: Boolean(process.env.OPENROUTER_API_KEY),
-    mistralKey: Boolean(process.env.MISTRAL_API_KEY),
-  };
+  const checks = await collectDoctorChecks();
   process.stdout.write(`${JSON.stringify(checks, null, 2)}\n`);
   return checks.pdftotext && checks.pdftocairo && checks.pdftoppm && checks.tesseract ? 0 : 1;
 }

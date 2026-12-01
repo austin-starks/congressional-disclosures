@@ -78,8 +78,11 @@ export function createSingleFlight(backend: LeaseBackend, options: SingleFlightO
       if (!existing || existing.expiresAt > now) return { kind: "HELD" };
 
       const attempted = existing.attemptedAt;
+      const abandonedBaseline = attempted === undefined
+        ? 0
+        : Math.max(existing.expiresAt.getTime(), attempted.getTime());
       const reclaimable =
-        attempted === undefined || now.getTime() - attempted.getTime() >= abandonedAfterMs;
+        attempted === undefined || now.getTime() - abandonedBaseline >= abandonedAfterMs;
       if (!reclaimable) return { kind: "HELD" };
 
       // Clearing the attempt marker matters: without it the reclaimer's own failure would
