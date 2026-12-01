@@ -4,9 +4,9 @@ import { join } from "node:path";
 function packageVersion(): string {
   try {
     const raw = JSON.parse(readFileSync(join(__dirname, "..", "..", "package.json"), "utf8")) as { version?: unknown };
-    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "2.2.4";
+    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "2.2.5";
   } catch {
-    return "2.2.4";
+    return "2.2.5";
   }
 }
 

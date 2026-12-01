@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   estimateDatasetSqliteBytes,
@@ -124,22 +125,97 @@ describe("public dataset SQLite materialization", () => {
     expect(estimateDatasetSqliteBytes(fixtureSnapshot())).toBe(256_000_000);
   });
 
-  test("removes stale WAL and SHM sidecar files when replacing an existing database", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-wal-"));
+  test("refreshes in place while independent WAL clients keep a consistent snapshot and keep writing", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-live-"));
     const database = join(directory, "congressional.sqlite");
-    await writeFile(database, "stale db");
-    await writeFile(`${database}-wal`, "stale wal");
-    await writeFile(`${database}-shm`, "stale shm");
+    const options = { datasetDirectory: directory, databasePath: database, snapshot: fixtureSnapshot(), readParquetFile: readFixtureParquet };
+    await materializeCongressionalDatasetSqlite(options);
+    const writer = new DatabaseSync(database);
+    const reader = new DatabaseSync(database);
+    try {
+      writer.exec(`
+        PRAGMA journal_mode=WAL;
+        PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE user_notes(value INTEGER);
+        INSERT INTO user_notes VALUES (42);
+        UPDATE political_filings SET filer_last='Prior';
+        ALTER TABLE political_trade_events DROP COLUMN comment;
+        INSERT INTO sync_runs VALUES ('old','then','then','ok','');
+      `);
+      reader.exec("BEGIN");
+      expect(reader.prepare("SELECT filer_last FROM political_filings").get()?.filer_last).toBe("Prior");
+      await materializeCongressionalDatasetSqlite(options);
+      expect(reader.prepare("SELECT filer_last FROM political_filings").get()?.filer_last).toBe("Prior");
+      reader.exec("COMMIT");
+      expect(reader.prepare("SELECT filer_last FROM political_filings").get()?.filer_last).toBe("Pelosi");
+      expect(writer.prepare("SELECT comment FROM political_trade_events").get()?.comment).toBe("Filed option terms");
+      expect(writer.prepare("SELECT * FROM sync_runs").all()).toHaveLength(0);
+      writer.exec("INSERT INTO user_notes VALUES (43)");
+      const fresh = new DatabaseSync(database, { readOnly: true });
+      try {
+        expect(fresh.prepare("SELECT value FROM user_notes ORDER BY value").all()).toEqual([{ value: 42 }, { value: 43 }]);
+        expect(fresh.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      } finally {
+        fresh.close();
+      }
+    } finally {
+      reader.close();
+      writer.close();
+    }
+  });
 
-    await materializeCongressionalDatasetSqlite({
-      datasetDirectory: directory,
-      databasePath: database,
-      snapshot: fixtureSnapshot(),
-      readParquetFile: readFixtureParquet,
-    });
+  test("an uncommitted writer retains its transaction when publication times out on its lock", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-busy-"));
+    const database = join(directory, "congressional.sqlite");
+    const options = { datasetDirectory: directory, databasePath: database, snapshot: fixtureSnapshot(), readParquetFile: readFixtureParquet };
+    await materializeCongressionalDatasetSqlite(options);
+    const writer = new DatabaseSync(database);
+    try {
+      writer.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; UPDATE political_filings SET filer_last='In flight';");
+      await expect(materializeCongressionalDatasetSqlite(options)).rejects.toThrow(/locked|busy/i);
+      writer.exec("COMMIT");
+      const fresh = new DatabaseSync(database, { readOnly: true });
+      try {
+        expect(fresh.prepare("SELECT filer_last FROM political_filings").get()?.filer_last).toBe("In flight");
+      } finally {
+        fresh.close();
+      }
+    } finally {
+      writer.close();
+    }
+  }, 15_000);
 
-    await expect(stat(`${database}-wal`)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(stat(`${database}-shm`)).rejects.toMatchObject({ code: "ENOENT" });
+  test("rolls back replacement and sync bookkeeping if destination row counts do not match", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-rollback-"));
+    const database = join(directory, "congressional.sqlite");
+    const options = { datasetDirectory: directory, databasePath: database, snapshot: fixtureSnapshot(), readParquetFile: readFixtureParquet };
+    await materializeCongressionalDatasetSqlite(options);
+    const db = new DatabaseSync(database);
+    try {
+      db.exec(`
+        UPDATE political_filings SET filer_last='Prior';
+        INSERT INTO sync_runs VALUES ('keep','then','then','ok','');
+        CREATE TRIGGER ignore_event BEFORE INSERT ON political_trade_events BEGIN SELECT RAISE(IGNORE); END;
+      `);
+      await expect(materializeCongressionalDatasetSqlite(options)).rejects.toThrow(/row count mismatch for political_trade_events/);
+      expect(db.prepare("SELECT filer_last FROM political_filings").get()?.filer_last).toBe("Prior");
+      expect(db.prepare("SELECT run_id FROM sync_runs").get()?.run_id).toBe("keep");
+      expect(db.prepare("SELECT count(*) AS n FROM political_trade_events").get()?.n).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("preserves recovery files when the main database is missing or corrupt", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congressional-sqlite-recovery-"));
+    const database = join(directory, "congressional.sqlite");
+    const options = { datasetDirectory: directory, databasePath: database, snapshot: fixtureSnapshot(), readParquetFile: readFixtureParquet };
+    await writeFile(database + "-wal", "journal requiring recovery");
+    await expect(materializeCongressionalDatasetSqlite(options)).rejects.toThrow(/recovery files/);
+    expect(await readFile(database + "-wal", "utf8")).toBe("journal requiring recovery");
+    await writeFile(database, "invalid database");
+    await expect(materializeCongressionalDatasetSqlite(options)).rejects.toThrow(/not a database/);
+    expect(await readFile(database, "utf8")).toBe("invalid database");
   });
 
   test("rejects unsupported owner values in trade and event rows", async () => {

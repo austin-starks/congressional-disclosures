@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.5 - 2026-12-01
+
+- Downloaded SQLite snapshots refresh existing databases in a single transaction, preserving open readers, committed WAL data in application tables, and the previous snapshot on failure.
+- Legislator downloads retry interrupted response bodies. Public dataset downloads verify checksums during import and retry stalled transfers.
+- House page re-rendering retains its source PDF, Senate pagination is bounded, and sync honors filing limits and dry runs.
+
 ## 2.2.4 - 2026-12-01
 
 - Material comment changes on amended filings (including option strike corrections and unnumbered Senate `(Amendment)` filings) now cut a new point-in-time event version instead of being swallowed as repeats, while preferring exact transaction-field matches before one-field conflict fallbacks.

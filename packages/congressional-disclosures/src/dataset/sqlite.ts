@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, rename, stat, statfs, unlink } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { link, mkdir, mkdtemp, rm, stat, statfs } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
 
 import { PTR_OWNERS } from "../extraction";
 import {
@@ -252,13 +252,24 @@ async function availableBytes(path: string): Promise<number> {
   return bytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(bytes);
 }
 
+async function statIfPresent(path: string) {
+  try {
+    return await stat(path);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 export async function datasetSqlitePlan(
   databasePath: string,
   snapshot: CongressionalDatasetSnapshot,
 ): Promise<DatasetSqlitePlan> {
   const database = resolve(databasePath);
   await mkdir(dirname(database), { recursive: true });
-  const estimatedBytes = estimateDatasetSqliteBytes(snapshot);
+  // Replacing an existing snapshot can journal its old pages until publication commits.
+  const existingBytes = (await statIfPresent(database))?.size ?? 0;
+  const estimatedBytes = estimateDatasetSqliteBytes(snapshot) + existingBytes;
   const freeBytes = await availableBytes(dirname(database));
   return {
     database,
@@ -326,19 +337,38 @@ async function readParquetFile(path: string): Promise<readonly unknown[]> {
   return parquetReadObjects({ file, compressors });
 }
 
-async function removeSidecarFiles(path: string): Promise<void> {
-  await Promise.all([`${path}-shm`, `${path}-wal`].map((candidate) => unlink(candidate).catch((error: unknown) => {
-    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    if (code !== "ENOENT") throw error;
-  })));
-}
+async function publishDatabase(database: string, snapshot: PoliticalLakeSnapshot): Promise<void> {
+  if (await statIfPresent(database)) {
+    SQLitePoliticalRepository.publishSnapshot(database, snapshot);
+    return;
+  }
 
-async function removeSqliteFiles(path: string): Promise<void> {
-  await unlink(path).catch((error: unknown) => {
-    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    if (code !== "ENOENT") throw error;
-  });
-  await removeSidecarFiles(path);
+  // A journal without its database can contain the only surviving recovery data.
+  const journals = await Promise.all(["-wal", "-shm", "-journal"].map((suffix) => statIfPresent(database + suffix)));
+  if (journals.some(Boolean)) {
+    if (await statIfPresent(database)) {
+      SQLitePoliticalRepository.publishSnapshot(database, snapshot);
+      return;
+    }
+    throw new Error(`SQLite recovery files exist without their database at ${database}`);
+  }
+
+  const stage = await mkdtemp(database + ".partial-");
+  const ready = join(stage, "snapshot.sqlite");
+  try {
+    SQLitePoliticalRepository.publishSnapshot(ready, snapshot);
+    try {
+      await link(ready, database);
+    } catch (error) {
+      if (!error || typeof error !== "object" || !("code" in error)) throw error;
+      // A concurrent creator wins the pathname. Filesystems without hard links
+      // also support publishing the complete schema and contents by transaction.
+      if (!["EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EMLINK"].includes(String(error.code))) throw error;
+      SQLitePoliticalRepository.publishSnapshot(database, snapshot);
+    }
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 }
 
 export async function materializeCongressionalDatasetSqlite(
@@ -383,26 +413,7 @@ export async function materializeCongressionalDatasetSqlite(
     ),
   };
 
-  const partial = `${database}.partial-${randomUUID()}`;
-  await removeSqliteFiles(partial);
-  const repository = new SQLitePoliticalRepository(partial);
-  try {
-    await repository.replaceSnapshot(lake);
-    const counts = await repository.counts();
-    if (counts.filings !== lake.filings.length || counts.trades !== lake.trades.length || counts.events !== lake.events.length) {
-      throw new Error(`SQLite row count mismatch after import: ${JSON.stringify(counts)}`);
-    }
-  } catch (error) {
-    await repository.close().catch(() => undefined);
-    await removeSqliteFiles(partial);
-    throw error;
-  }
-  await repository.close();
-
-  await removeSidecarFiles(database);
-  await rename(partial, database);
-  await removeSidecarFiles(database);
-  await removeSqliteFiles(partial);
+  await publishDatabase(database, lake);
   options.onProgress?.(`Created ${database}`);
   const databaseBytes = (await stat(database)).size;
   return {

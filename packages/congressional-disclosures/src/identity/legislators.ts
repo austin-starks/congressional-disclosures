@@ -35,39 +35,34 @@ function assertFullSha(commit: string): string {
   return commit;
 }
 
-async function fetchWithTimeoutAndRetry(
+async function fetchWithTimeoutAndRetry<T>(
   fetcher: LegislatorsFetch,
   url: string,
-  headers?: Record<string, string>,
+  description: string,
+  read: (response: Awaited<ReturnType<LegislatorsFetch>>) => Promise<T>,
   options?: LegislatorsRequestOptions,
-): Promise<Awaited<ReturnType<LegislatorsFetch>>> {
+  headers?: Record<string, string>,
+): Promise<T> {
   const timeoutMs = options?.timeoutMs ?? DEFAULT_LEGISLATORS_TIMEOUT_MS;
   const retries = options?.retries ?? DEFAULT_LEGISLATORS_RETRIES;
   const retryDelayMs = options?.retryDelayMs ?? DEFAULT_LEGISLATORS_RETRY_DELAY_MS;
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt <= retries; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
+    let response: Awaited<ReturnType<LegislatorsFetch>> | undefined;
     try {
-      const response = await fetcher(url, {
+      response = await fetcher(url, {
         ...(headers ? { headers } : {}),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (response.ok || !isRetryableHttpStatus(response.status)) return response;
-      const retryAfterMs = response.status === 429 || response.status === 503
+      if (response.ok) return await read(response);
+      throw new Error(`${description} failed with HTTP ${response.status}`);
+    } catch (error) {
+      if (attempt >= retries || (response && !response.ok && !isRetryableHttpStatus(response.status))) throw error;
+      const retryAfter = response?.status === 429 || response?.status === 503
         ? parseRetryAfterMs(response.headers?.get("retry-after"))
         : null;
-      if (attempt < retries) {
-        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt, retryAfterMs)));
-        continue;
-      }
-      return response;
-    } catch (error) {
-      lastError = error;
-      if (attempt < retries) {
-        await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt)));
-      }
+      await new Promise((resolve) => setTimeout(resolve, computeRetryDelayMs(retryDelayMs, attempt, retryAfter)));
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(`Request failed: ${url}`);
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -141,14 +136,15 @@ export async function latestLegislatorsCommit(
   fetcher: LegislatorsFetch = fetch,
   options?: LegislatorsRequestOptions,
 ): Promise<string> {
-  const response = await fetchWithTimeoutAndRetry(
+  const body = await fetchWithTimeoutAndRetry(
     fetcher,
     `https://api.github.com/repos/${LEGISLATORS_REPOSITORY}/commits/${LEGISLATORS_BRANCH}`,
-    { accept: "application/vnd.github+json" },
+    "GitHub commit lookup",
+    (response) => response.json(),
     options,
+    { accept: "application/vnd.github+json" },
   );
-  if (!response.ok) throw new Error(`GitHub commit lookup failed with HTTP ${response.status}`);
-  const commit = text(record(await response.json(), "commit response").sha, "commit sha");
+  const commit = text(record(body, "commit response").sha, "commit sha");
   if (!FULL_SHA.test(commit)) throw new Error(`GitHub returned a malformed commit ${commit}`);
   return commit;
 }
@@ -161,14 +157,14 @@ export async function downloadLegislators(
 ): Promise<{ current: Uint8Array; historical: Uint8Array }> {
   assertFullSha(commit);
   const get = async (file: string): Promise<Uint8Array> => {
-    const response = await fetchWithTimeoutAndRetry(
+    const bytes = await fetchWithTimeoutAndRetry(
       fetcher,
       `https://raw.githubusercontent.com/${LEGISLATORS_REPOSITORY}/${commit}/${file}`,
-      undefined,
+      `${file} at ${commit}`,
+      (response) => response.arrayBuffer(),
       options,
     );
-    if (!response.ok) throw new Error(`${file} at ${commit} failed with HTTP ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
+    return new Uint8Array(bytes);
   };
   const [current, historical] = await Promise.all([get(FILES.current), get(FILES.historical)]);
   return { current, historical };

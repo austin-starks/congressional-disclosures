@@ -252,6 +252,40 @@ describe("congress-legislators files", () => {
     }
   });
 
+  test("retries both commit JSON and file bytes when a 200 response fails during transfer", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congress-legislators-body-"));
+    const attempts = new Map<string, number>();
+    const fetcher: LegislatorsFetch = async (url) => {
+      const attempt = (attempts.get(url) ?? 0) + 1;
+      attempts.set(url, attempt);
+      if (attempt === 1) {
+        return new Response(new ReadableStream({
+          start(controller) { controller.error(new TypeError("connection reset")); },
+        }));
+      }
+      if (url.includes("/commits/")) return Response.json({ sha: commit });
+      return new Response(url.endsWith("legislators-current.json") ? current.toString() : historical.toString());
+    };
+    try {
+      const snapshot = await loadLegislators({ cacheDir: directory, fetcher, retryDelayMs: 1, retries: 1 });
+      expect(snapshot.legislators.map((member) => member.bioguide)).toEqual(["F000472"]);
+      expect([...attempts.values()]).toEqual([2, 2, 2]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("fails permanently rejected commit lookups after a single attempt", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "congress-legislators-permanent-"));
+    const fetcher = jest.fn(async () => new Response(null, { status: 404 }));
+    try {
+      await expect(loadLegislators({ cacheDir: directory, fetcher, retryDelayMs: 1, retries: 2 })).rejects.toThrow(/HTTP 404/);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   test("retries transient GitHub errors with AbortSignal and writes cache files atomically", async () => {
     const directory = await mkdtemp(join(tmpdir(), "congress-legislators-retry-"));
     let currentAttempts = 0;

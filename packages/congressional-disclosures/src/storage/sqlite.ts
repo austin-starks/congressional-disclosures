@@ -14,10 +14,8 @@ import type {
 } from "../lake/types";
 import type { PoliticalRepository } from "./repository";
 
+const CONNECTION_SETTINGS = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;";
 const SCHEMA = `
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS political_filings (
   chamber TEXT NOT NULL, doc_id TEXT NOT NULL, filer_first TEXT NOT NULL, filer_last TEXT NOT NULL,
@@ -201,6 +199,53 @@ function placeholders(count: number): string {
   return `(${Array(count).fill("?").join(",")})`;
 }
 
+function initializeSchema(db: DatabaseSync): void {
+  db.exec(SCHEMA);
+  for (const table of IDENTITY_TABLES) {
+    const present = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((column) => String(rowObject(column).name)));
+    for (const [name, ddl] of IDENTITY_COLUMN_DDL) {
+      if (!present.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${ddl}`);
+    }
+  }
+  db.exec(IDENTITY_INDEXES);
+  const eventColumns = new Set(db.prepare("PRAGMA table_info(political_trade_events)").all()
+    .map((column) => String(rowObject(column).name)));
+  if (!eventColumns.has("comment")) {
+    db.exec("ALTER TABLE political_trade_events ADD COLUMN comment TEXT");
+    db.exec(`
+      UPDATE political_trade_events
+      SET comment = (
+        SELECT trade.comment FROM political_trades trade
+        WHERE trade.chamber = political_trade_events.chamber
+          AND trade.doc_id = political_trade_events.source_doc_id
+          AND trade.row_index = political_trade_events.source_row_index
+      )
+    `);
+  }
+  db.exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, CURRENT_TIMESTAMP)");
+}
+
+function transaction(db: DatabaseSync, write: () => void): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    write();
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function writeSnapshot(db: DatabaseSync, snapshot: PoliticalLakeSnapshot): void {
+  const insertFiling = db.prepare(`INSERT INTO political_filings (${FILING_COLUMNS}) VALUES ${placeholders(26)}`);
+  const insertTrade = db.prepare(`INSERT INTO political_trades (${TRADE_COLUMNS}) VALUES ${placeholders(36)}`);
+  const insertEvent = db.prepare(`INSERT INTO political_trade_events (${EVENT_COLUMNS}) VALUES ${placeholders(28)}`);
+  db.exec("DELETE FROM political_trade_events; DELETE FROM political_trades; DELETE FROM political_filings;");
+  for (const filing of snapshot.filings) insertFiling.run(...filingValues(filing));
+  for (const trade of snapshot.trades) insertTrade.run(...tradeValues(trade));
+  for (const event of snapshot.events) insertEvent.run(...eventValues(event));
+}
+
 export class SQLitePoliticalRepository implements PoliticalRepository {
   private readonly db: DatabaseSync;
 
@@ -208,29 +253,37 @@ export class SQLitePoliticalRepository implements PoliticalRepository {
     const absolute = resolve(path);
     mkdirSync(dirname(absolute), { recursive: true });
     this.db = new DatabaseSync(absolute);
-    this.db.exec(SCHEMA);
-    for (const table of IDENTITY_TABLES) {
-      const present = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map((column) => String(rowObject(column).name)));
-      for (const [name, ddl] of IDENTITY_COLUMN_DDL) {
-        if (!present.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${ddl}`);
-      }
+    try {
+      this.db.exec(CONNECTION_SETTINGS);
+      this.db.exec("PRAGMA journal_mode = WAL");
+      initializeSchema(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
     }
-    this.db.exec(IDENTITY_INDEXES);
-    const eventColumns = new Set(this.db.prepare("PRAGMA table_info(political_trade_events)").all()
-      .map((column) => String(rowObject(column).name)));
-    if (!eventColumns.has("comment")) {
-      this.db.exec("ALTER TABLE political_trade_events ADD COLUMN comment TEXT");
-      this.db.exec(`
-        UPDATE political_trade_events
-        SET comment = (
-          SELECT trade.comment FROM political_trades trade
-          WHERE trade.chamber = political_trade_events.chamber
-            AND trade.doc_id = political_trade_events.source_doc_id
-            AND trade.row_index = political_trade_events.source_row_index
-        )
-      `);
+  }
+
+  /** Replace the public snapshot and its sync bookkeeping in one destination transaction. */
+  static publishSnapshot(path: string, snapshot: PoliticalLakeSnapshot): void {
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(CONNECTION_SETTINGS);
+      transaction(db, () => {
+        initializeSchema(db);
+        writeSnapshot(db, snapshot);
+        db.exec("DELETE FROM sync_receipts; DELETE FROM sync_runs;");
+        for (const [table, rows] of [
+          ["political_filings", snapshot.filings.length],
+          ["political_trades", snapshot.trades.length],
+          ["political_trade_events", snapshot.events.length],
+        ] as const) {
+          const count = db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count;
+          if (count !== rows) throw new Error(`SQLite row count mismatch for ${table}: expected ${rows}, received ${count}`);
+        }
+      });
+    } finally {
+      db.close();
     }
-    this.db.exec("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, CURRENT_TIMESTAMP)");
   }
 
   async snapshot(): Promise<PoliticalLakeSnapshot> {
@@ -263,20 +316,7 @@ export class SQLitePoliticalRepository implements PoliticalRepository {
   }
 
   async replaceSnapshot(snapshot: PoliticalLakeSnapshot): Promise<void> {
-    const insertFiling = this.db.prepare(`INSERT INTO political_filings (${FILING_COLUMNS}) VALUES ${placeholders(26)}`);
-    const insertTrade = this.db.prepare(`INSERT INTO political_trades (${TRADE_COLUMNS}) VALUES ${placeholders(36)}`);
-    const insertEvent = this.db.prepare(`INSERT INTO political_trade_events (${EVENT_COLUMNS}) VALUES ${placeholders(28)}`);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.exec("DELETE FROM political_trade_events; DELETE FROM political_trades; DELETE FROM political_filings;");
-      for (const filing of snapshot.filings) insertFiling.run(...filingValues(filing));
-      for (const trade of snapshot.trades) insertTrade.run(...tradeValues(trade));
-      for (const event of snapshot.events) insertEvent.run(...eventValues(event));
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    transaction(this.db, () => writeSnapshot(this.db, snapshot));
   }
 
   async replaceFilings(updates: readonly IdentifiedFilingRows[], runId: string): Promise<void> {
