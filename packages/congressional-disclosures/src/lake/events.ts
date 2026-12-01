@@ -160,8 +160,8 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
     const amendedDocs = amendedDate ? filingDocsByFilerDate.get(`${key}|${amendedDate}`) : undefined;
     const amendsEvent = (event: OpenEvent): boolean =>
       Boolean(amendedDocs && [...event.allDocIds].some((docId) => amendedDocs.has(docId)));
-    const isAmendmentOf = (event: OpenEvent): boolean =>
-      amendsEvent(event) || (sharesId(event) && Boolean(row.filingStatus && /^amend/i.test(row.filingStatus)));
+    const isAmendedRow = Boolean(row.filingStatus && /^amend/i.test(row.filingStatus));
+    const isAmendmentOf = (event: OpenEvent): boolean => amendsEvent(event) || isAmendedRow;
     const rowComment = normalizedComment(row.comment);
     const hasCommentChange = (event: OpenEvent): boolean => {
       const current = event.versions[event.versions.length - 1];
@@ -190,14 +190,45 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
       continue;
     }
 
-    const corrected = inCreationOrder(sameId).find((event) => isCandidate(event) && sharesId(event)) ??
-      (amendedDocs && roles.ticker !== null ? inCreationOrder(index.byTicker.get(roles.ticker)).find((event) => {
-        if (!isCandidate(event) || !amendsEvent(event) || event.roles.ticker !== roles.ticker) return false;
-        const conflicts = conflictingRoles(event.roles, roles).length;
-        return conflicts === 1 || (
-          conflicts === 0 && roles.transactionDate !== null && event.roles.transactionDate === roles.transactionDate && hasCommentChange(event)
+    const findCorrected = (): OpenEvent | undefined => {
+      const byId = inCreationOrder(sameId).find((event) => isCandidate(event) && sharesId(event));
+      if (byId) return byId;
+
+      if (amendedDocs && roles.ticker !== null) {
+        const amendedCandidates = inCreationOrder(index.byTicker.get(roles.ticker)).filter(
+          (event) => isCandidate(event) && amendsEvent(event) && event.roles.ticker === roles.ticker
         );
-      }) : undefined);
+        // Resolve exact transaction-field matches before falling back to one-field
+        // corrections so a comment-only amendment cannot attach to a sibling trade
+        // in another amount bracket or date.
+        const exactCommentMatches = amendedCandidates.filter(
+          (event) =>
+            conflictingRoles(event.roles, roles).length === 0 &&
+            roles.transactionDate !== null &&
+            event.roles.transactionDate === roles.transactionDate &&
+            hasCommentChange(event)
+        );
+        if (exactCommentMatches.length > 0) {
+          return exactCommentMatches.length === 1 ? exactCommentMatches[0] : undefined;
+        }
+        const oneConflictMatches = amendedCandidates.filter(
+          (event) => conflictingRoles(event.roles, roles).length === 1
+        );
+        return oneConflictMatches.length === 1 ? oneConflictMatches[0] : undefined;
+      }
+
+      // Unnumbered amendments (such as Senate "(Amendment)" reports without an
+      // amendedReportDate) still mark rows as Amended. Version a single unambiguous
+      // exact match when the comment changes; if multiple candidates match, leave
+      // corrected undefined so the observation is preserved separately instead of
+      // being swallowed into a repeat.
+      if (isAmendedRow) {
+        const exactCommentMatches = repeatedCandidates.filter((event) => hasCommentChange(event));
+        return exactCommentMatches.length === 1 ? exactCommentMatches[0] : undefined;
+      }
+      return undefined;
+    };
+    const corrected = findCorrected();
     if (corrected) {
       const previous = corrected.versions[corrected.versions.length - 1];
       if (!previous) throw new Error(`Event ${corrected.eventId} has no current version`);

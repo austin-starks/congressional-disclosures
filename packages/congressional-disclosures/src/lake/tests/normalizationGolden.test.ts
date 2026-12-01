@@ -161,6 +161,116 @@ describe("lake normalization golden cases", () => {
     ]);
   });
 
+  test("matches an exact transaction before a one-field correction when two same-ticker options differ by amount", () => {
+    const firstTrade = {
+      ...initialTransaction,
+      rowNumber: 1,
+      amount: "$15,001 - $50,000",
+      comment: "25 NVDA Dec 2024 $90 calls; partial sale",
+    };
+    const secondTrade = {
+      ...initialTransaction,
+      rowNumber: 2,
+      amount: "$50,001 - $100,000",
+      comment: "50 NVDA Dec 2024 $120 calls; partial sale",
+    };
+    const initial = senateElectronicFilingRows(initialReport, [firstTrade, secondTrade]);
+    const commentAmended = senateElectronicFilingRows(amendedReport, [{
+      ...secondTrade,
+      rowNumber: 1,
+      comment: "50 NVDA Dec 2024 $125 calls; partial sale",
+    }]);
+
+    const lake = identifiedLake(
+      [initial.filing, commentAmended.filing],
+      [...initial.trades, ...commentAmended.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+
+    expect(events).toHaveLength(3);
+    const firstEventVersions = events.filter((event) => event.eventId === `senate:${initialReport.reportId}:0`);
+    const secondEventVersions = events.filter((event) => event.eventId === `senate:${initialReport.reportId}:1`);
+
+    expect(firstEventVersions).toHaveLength(1);
+    expect(firstEventVersions[0]).toMatchObject({
+      version: 1,
+      amountLow: 15_001,
+      amountHigh: 50_000,
+      comment: "25 NVDA Dec 2024 $90 calls; partial sale",
+      supersededAt: null,
+    });
+
+    expect(secondEventVersions).toHaveLength(2);
+    expect(secondEventVersions[0]).toMatchObject({
+      version: 1,
+      amountLow: 50_001,
+      amountHigh: 100_000,
+      comment: "50 NVDA Dec 2024 $120 calls; partial sale",
+      supersededAt: commentAmended.filing.availableAt,
+    });
+    expect(secondEventVersions[1]).toMatchObject({
+      version: 2,
+      amountLow: 50_001,
+      amountHigh: 100_000,
+      comment: "50 NVDA Dec 2024 $125 calls; partial sale",
+      supersededAt: null,
+    });
+  });
+
+  test("preserves changed terms on an unnumbered Senate (Amendment) and avoids swallowing ambiguous matches", () => {
+    const unnumberedAmendment = {
+      ...amendedReport,
+      reportId: "33333333-3333-4333-8333-333333333333",
+      reportTitle: "Periodic Transaction Report for 06/10/2024 (Amendment)",
+    };
+
+    // Unambiguous single prior match: should version $120 -> $125.
+    const initial = senateElectronicFilingRows(initialReport, initialTransactions);
+    const amended = senateElectronicFilingRows(unnumberedAmendment, [{
+      ...initialTransaction,
+      comment: "50 NVDA Dec 2024 $125 calls; partial sale",
+    }]);
+    expect(amended.filing.amendedReportDate).toBeNull();
+    expect(amended.trades[0]?.filingStatus).toBe("Amended");
+
+    const singleLake = identifiedLake([initial.filing, amended.filing], [...initial.trades, ...amended.trades]);
+    const singleEvents = buildPoliticalTradeEvents(singleLake.trades, singleLake.filings);
+    expect(singleEvents).toHaveLength(2);
+    expect(singleEvents[0]).toMatchObject({
+      version: 1,
+      comment: "50 NVDA Dec 2024 $120 calls; partial sale",
+      supersededAt: amended.filing.availableAt,
+    });
+    expect(singleEvents[1]).toMatchObject({
+      eventId: singleEvents[0]?.eventId,
+      version: 2,
+      comment: "50 NVDA Dec 2024 $125 calls; partial sale",
+      supersededAt: null,
+    });
+
+    // Ambiguous multi-candidate match: two identical-role prior trades ($120 and $140).
+    // Preserve the $125 observation separately instead of swallowing it as a repeat.
+    const multiInitial = senateElectronicFilingRows(initialReport, [
+      initialTransaction,
+      {
+        ...initialTransaction,
+        rowNumber: 2,
+        comment: "50 NVDA Dec 2024 $140 calls; partial sale",
+      },
+    ]);
+    const multiLake = identifiedLake(
+      [multiInitial.filing, amended.filing],
+      [...multiInitial.trades, ...amended.trades],
+    );
+    const multiEvents = buildPoliticalTradeEvents(multiLake.trades, multiLake.filings);
+    expect(multiEvents).toHaveLength(3);
+    expect(multiEvents.map((event) => event.comment)).toEqual([
+      "50 NVDA Dec 2024 $120 calls; partial sale",
+      "50 NVDA Dec 2024 $140 calls; partial sale",
+      "50 NVDA Dec 2024 $125 calls; partial sale",
+    ]);
+  });
+
   test("surfaces dropped misdated rows instead of silently returning clean ok", () => {
     const misdatedSenate = senateElectronicFilingRows(initialReport, [
       initialTransaction,
