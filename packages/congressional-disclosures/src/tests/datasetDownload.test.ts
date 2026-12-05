@@ -197,4 +197,25 @@ describe("public dataset download", () => {
     expect(fileSignal?.aborted).toBe(false);
     expect(await readFile(join(destination, "data/political_trade_events/2026.parquet"))).toEqual(content);
   });
+
+  test("rejects invalid retry budgets before fetching", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "congressional-dataset-bad-retries-"));
+    const fetcher = jest.fn(async () => { throw new Error("unexpected fetch"); });
+    for (const badRetries of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(downloadCongressionalDataset({ destination, fetcher, retries: badRetries }))
+        .rejects.toThrow(/non-negative integer/);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  test("rejects Object.prototype property names as unknown tables", async () => {
+    const destination = await mkdtemp(join(tmpdir(), "congressional-dataset-proto-"));
+    const content = Buffer.from("parquet fixture");
+    const snapshot = snapshotFor(content);
+    const fetcher = jest.fn(async () => new Response(JSON.stringify(snapshot)));
+    for (const table of ["toString", "constructor", "valueOf", "__proto__"]) {
+      await expect(downloadCongressionalDataset({ destination, fetcher, table }))
+        .rejects.toThrow(new RegExp(`Unknown table ${table}`));
+    }
+  });
 });

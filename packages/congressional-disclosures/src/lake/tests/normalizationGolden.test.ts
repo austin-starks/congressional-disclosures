@@ -1,4 +1,4 @@
-import { identifiedLake } from "../../tests/helpers";
+import { filingRowsFixture, identifiedLake } from "../../tests/helpers";
 import { buildPoliticalTradeEvents } from "../events";
 import { houseFilingRows, senateElectronicFilingRows, senatePaperFilingRows } from "../normalize";
 import type { PoliticalTradeEventRow } from "../types";
@@ -363,5 +363,434 @@ describe("lake normalization golden cases", () => {
     const clean = senateElectronicFilingRows(initialReport, initialTransactions);
     expect(clean.dropped).toEqual([]);
     expect(clean.filing.failureReason).toBeNull();
+  });
+
+  test("same-day House original and amendment with shared sourceTransactionId orders original before amendment even when amendment docId sorts earlier", () => {
+    const sameDay = new Date("2024-06-16T03:59:59.999Z");
+    const original = filingRowsFixture({
+      filing: {
+        docId: "20019999",
+        filingDate: "2024-06-15",
+        availableAt: sameDay,
+        amendedReportDate: null,
+      },
+      trades: [{
+        sourceTransactionId: "TX-42",
+        filingStatus: "New",
+        printedTicker: "NVDA",
+        amountBracket: "$50,001 - $100,000",
+        amountLow: 50_001,
+        amountHigh: 100_000,
+        comment: "original terms",
+      }],
+    });
+    const amendment = filingRowsFixture({
+      filing: {
+        docId: "20010001",
+        filingDate: "2024-06-15",
+        availableAt: sameDay,
+        amendedReportDate: "2024-06-15",
+      },
+      trades: [{
+        sourceTransactionId: "TX-42",
+        filingStatus: "Amended",
+        printedTicker: "NVDA",
+        amountBracket: "$100,001 - $250,000",
+        amountLow: 100_001,
+        amountHigh: 250_000,
+        comment: "amended terms",
+      }],
+    });
+
+    const lake = identifiedLake(
+      [amendment.filing, original.filing],
+      [...amendment.trades, ...original.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      version: 1,
+      sourceDocId: "20010001",
+      sourceTransactionId: "TX-42",
+      amountLow: 100_001,
+      amountHigh: 250_000,
+      comment: "amended terms",
+      availableAt: sameDay,
+      supersededAt: null,
+    });
+  });
+
+  test("same-day Senate original and amendment orders original before amendment even when amendment UUID sorts earlier", () => {
+    const sameDayOriginal = {
+      ...initialReport,
+      reportId: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      submittedDate: "06/10/2024",
+    };
+    const sameDayAmendment = {
+      ...amendedReport,
+      reportId: "00000000-0000-4000-8000-000000000000",
+      submittedDate: "06/10/2024",
+    };
+    const original = senateElectronicFilingRows(sameDayOriginal, initialTransactions);
+    const amendment = senateElectronicFilingRows(sameDayAmendment, amendedTransactions);
+    expect(original.filing.availableAt.getTime()).toBe(amendment.filing.availableAt.getTime());
+
+    const lake = identifiedLake(
+      [amendment.filing, original.filing],
+      [...amendment.trades, ...original.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      version: 1,
+      sourceDocId: sameDayAmendment.reportId,
+      amountLow: 100_001,
+      amountHigh: 250_000,
+      comment: "50 NVDA Dec 2024 $120 calls; corrected amount range",
+      supersededAt: null,
+    });
+  });
+
+  test("guards the byId path so a stale original arriving after an amendment never overwrites or duplicates it", () => {
+    const earlierAmendment = filingRowsFixture({
+      filing: {
+        docId: "20010001",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        amendedReportDate: "2024-06-14",
+      },
+      trades: [{
+        sourceTransactionId: "TX-99",
+        filingStatus: "Amended",
+        printedTicker: "AAPL",
+        amountBracket: "$100,001 - $250,000",
+        amountLow: 100_001,
+        amountHigh: 250_000,
+        comment: "authoritative amended value",
+      }],
+    });
+    const staleOriginal = filingRowsFixture({
+      filing: {
+        docId: "20019999",
+        filingDate: "2024-06-16",
+        availableAt: new Date("2024-06-17T03:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [{
+        sourceTransactionId: "TX-99",
+        filingStatus: "New",
+        printedTicker: "AAPL",
+        amountBracket: "$50,001 - $100,000",
+        amountLow: 50_001,
+        amountHigh: 100_000,
+        comment: "stale original value",
+      }],
+    });
+
+    const lake = identifiedLake(
+      [earlierAmendment.filing, staleOriginal.filing],
+      [...earlierAmendment.trades, ...staleOriginal.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      version: 1,
+      sourceDocId: "20010001",
+      amountLow: 100_001,
+      amountHigh: 250_000,
+      comment: "authoritative amended value",
+      supersededAt: null,
+    });
+  });
+
+  test("formal amendment fixing a ticker typo (APPL -> AAPL) supersedes the prior event without double-counting", () => {
+    const original = filingRowsFixture({
+      filing: {
+        docId: "20020001",
+        filingDate: "2024-06-10",
+        availableAt: new Date("2024-06-11T03:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [
+        {
+          printedTicker: "APPL",
+          assetDescription: "Apple Inc. Common Stock",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+        },
+        {
+          printedTicker: "MSFT",
+          assetDescription: "Microsoft Corp.",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+        },
+      ],
+    });
+    const amendment = filingRowsFixture({
+      filing: {
+        docId: "20020002",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        amendedReportDate: "2024-06-10",
+      },
+      trades: [
+        {
+          printedTicker: "AAPL",
+          assetDescription: "Apple Inc. Common Stock",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+          filingStatus: "Amended",
+        },
+        {
+          printedTicker: "MSFT",
+          assetDescription: "Microsoft Corp.",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+          filingStatus: "New",
+        },
+      ],
+    });
+
+    const lake = identifiedLake(
+      [original.filing, amendment.filing],
+      [...original.trades, ...amendment.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+    const active = events.filter((event) => event.supersededAt === null);
+
+    expect(active).toHaveLength(2);
+    expect(active.map((event) => event.ticker).sort()).toEqual(["AAPL", "MSFT"]);
+    const applVersions = events.filter((event) => event.eventId === "house:20020001:0");
+    expect(applVersions).toHaveLength(2);
+    expect(applVersions[0]).toMatchObject({ version: 1, ticker: "APPL", supersededAt: amendment.filing.availableAt });
+    expect(applVersions[1]).toMatchObject({ version: 2, ticker: "AAPL", supersededAt: null });
+  });
+
+  test("unnumbered Senate amendments supersede prior events when changing amount, date, action, owner, or partialSale", () => {
+    const cases: Array<{
+      name: string;
+      change: Partial<typeof initialTransaction>;
+      expected: Partial<PoliticalTradeEventRow>;
+    }> = [
+      {
+        name: "amount",
+        change: { amount: "$100,001 - $250,000" },
+        expected: { amountLow: 100_001, amountHigh: 250_000 },
+      },
+      {
+        name: "transactionDate",
+        change: { transactionDate: "06/04/2024" },
+        expected: { transactionDate: "2024-06-04" },
+      },
+      {
+        name: "action",
+        change: { transactionType: "Purchase" },
+        expected: { action: "purchase", partialSale: false },
+      },
+      {
+        name: "owner",
+        change: { owner: "Self" },
+        expected: { owner: "self" },
+      },
+      {
+        name: "partialSale",
+        change: { transactionType: "Sale (Full)" },
+        expected: { action: "sale", partialSale: false },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const unnumberedAmendment = {
+        ...amendedReport,
+        reportId: `44444444-4444-4444-8444-44444444444${cases.indexOf(testCase)}`,
+        reportTitle: "Periodic Transaction Report for 06/10/2024 (Amendment)",
+      };
+      const initial = senateElectronicFilingRows(initialReport, [initialTransaction]);
+      const amended = senateElectronicFilingRows(unnumberedAmendment, [{
+        ...initialTransaction,
+        ...testCase.change,
+      }]);
+      expect(amended.filing.amendedReportDate).toBeNull();
+      expect(amended.trades[0]?.filingStatus).toBe("Amended");
+
+      const lake = identifiedLake([initial.filing, amended.filing], [...initial.trades, ...amended.trades]);
+      const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+      const active = events.filter((event) => event.supersededAt === null);
+
+      expect(active).toHaveLength(1);
+      expect(events).toHaveLength(2);
+      expect(events[0]).toMatchObject({ version: 1, supersededAt: amended.filing.availableAt });
+      expect(events[1]).toMatchObject({
+        eventId: events[0]?.eventId,
+        version: 2,
+        supersededAt: null,
+        ...testCase.expected,
+      });
+    }
+  });
+
+  test("Pelosi AMZN (20015042 -> 20016961) deterministically supersedes two identical prior trades 1-to-1 without double-counting", () => {
+    const amznBase = {
+      printedTicker: "AMZN",
+      assetDescription: "Amazon.com, Inc. - Call Option",
+      transactionDate: "2020-01-16",
+      action: "purchase" as const,
+      owner: "spouse" as const,
+      amountBracket: "$500,001 - $1,000,000",
+      amountLow: 500_001,
+      amountHigh: 1_000_000,
+      comment: "20 call options with a strike price of $1,600 and an expiration date of 1/15/21",
+    };
+    const original = filingRowsFixture({
+      filing: {
+        docId: "20015042",
+        filingDate: "2020-02-21",
+        availableAt: new Date("2020-02-22T04:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [amznBase, amznBase],
+    });
+    const amendment = filingRowsFixture({
+      filing: {
+        docId: "20016961",
+        filingDate: "2020-08-21",
+        availableAt: new Date("2020-08-22T03:59:59.999Z"),
+        amendedReportDate: "2020-02-21",
+      },
+      trades: [
+        {
+          ...amznBase,
+          amountBracket: "$1,000,001 - $5,000,000",
+          amountLow: 1_000_001,
+          amountHigh: 5_000_000,
+          filingStatus: "Amended",
+        },
+        {
+          ...amznBase,
+          amountBracket: "$1,000,001 - $5,000,000",
+          amountLow: 1_000_001,
+          amountHigh: 5_000_000,
+          filingStatus: "Amended",
+        },
+      ],
+    });
+
+    const lake = identifiedLake(
+      [original.filing, amendment.filing],
+      [...original.trades, ...amendment.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+    const active = events.filter((event) => event.supersededAt === null);
+
+    expect(active).toHaveLength(2);
+    expect(events).toHaveLength(4);
+    expect(events.filter((event) => event.eventId === "house:20015042:0")).toMatchObject([
+      { version: 1, amountLow: 500_001, supersededAt: amendment.filing.availableAt },
+      { version: 2, amountLow: 1_000_001, sourceDocId: "20016961", sourceRowIndex: 0, supersededAt: null },
+    ]);
+    expect(events.filter((event) => event.eventId === "house:20015042:1")).toMatchObject([
+      { version: 1, amountLow: 500_001, supersededAt: amendment.filing.availableAt },
+      { version: 2, amountLow: 1_000_001, sourceDocId: "20016961", sourceRowIndex: 1, supersededAt: null },
+    ]);
+  });
+
+  test("AB (20018011/20018355 -> 20018539) deterministically supersedes two prior trades across chained amendments without double-counting", () => {
+    const abBase = {
+      printedTicker: "AB",
+      assetDescription: "AllianceBernstein Holding L.P.",
+      transactionDate: "2021-01-21",
+      action: "purchase" as const,
+      owner: "spouse" as const,
+      amountBracket: "$250,001 - $500,000",
+      amountLow: 250_001,
+      amountHigh: 500_000,
+      comment: "Purchased 10,000 units",
+    };
+    const first = filingRowsFixture({
+      filing: {
+        docId: "20018011",
+        filingDate: "2021-01-25",
+        availableAt: new Date("2021-01-26T04:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [abBase, abBase],
+    });
+    const second = filingRowsFixture({
+      filing: {
+        docId: "20018355",
+        filingDate: "2021-03-19",
+        availableAt: new Date("2021-03-20T03:59:59.999Z"),
+        amendedReportDate: "2021-01-25",
+      },
+      trades: [
+        { ...abBase, comment: "Purchased 10,000 units (revised)", filingStatus: "Amended" },
+        { ...abBase, comment: "Purchased 10,000 units (revised)", filingStatus: "Amended" },
+      ],
+    });
+    const third = filingRowsFixture({
+      filing: {
+        docId: "20018539",
+        filingDate: "2021-04-12",
+        availableAt: new Date("2021-04-13T03:59:59.999Z"),
+        amendedReportDate: "2021-03-19",
+      },
+      trades: [
+        {
+          ...abBase,
+          amountBracket: "$500,001 - $1,000,000",
+          amountLow: 500_001,
+          amountHigh: 1_000_000,
+          comment: "Purchased 10,000 units (revised)",
+          filingStatus: "Amended",
+        },
+        {
+          ...abBase,
+          amountBracket: "$500,001 - $1,000,000",
+          amountLow: 500_001,
+          amountHigh: 1_000_000,
+          comment: "Purchased 10,000 units (revised)",
+          filingStatus: "Amended",
+        },
+      ],
+    });
+
+    const lake = identifiedLake(
+      [first.filing, second.filing, third.filing],
+      [...first.trades, ...second.trades, ...third.trades],
+    );
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+    const active = events.filter((event) => event.supersededAt === null);
+
+    expect(active).toHaveLength(2);
+    expect(events).toHaveLength(6);
+    expect(events.filter((event) => event.eventId === "house:20018011:0")).toMatchObject([
+      { version: 1, amountLow: 250_001, supersededAt: second.filing.availableAt },
+      { version: 2, amountLow: 250_001, sourceDocId: "20018355", supersededAt: third.filing.availableAt },
+      { version: 3, amountLow: 500_001, sourceDocId: "20018539", sourceRowIndex: 0, supersededAt: null },
+    ]);
+    expect(events.filter((event) => event.eventId === "house:20018011:1")).toMatchObject([
+      { version: 1, amountLow: 250_001, supersededAt: second.filing.availableAt },
+      { version: 2, amountLow: 250_001, sourceDocId: "20018355", supersededAt: third.filing.availableAt },
+      { version: 3, amountLow: 500_001, sourceDocId: "20018539", sourceRowIndex: 1, supersededAt: null },
+    ]);
   });
 });

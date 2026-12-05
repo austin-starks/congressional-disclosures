@@ -1,6 +1,6 @@
 import type { CompletionClient, CompletionUsage } from "../extraction";
 import { LocalCache, requestHash } from "../runtime/cache";
-import { computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
+import { assertValidRetries, computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
 
 export interface OpenAiCompatibleConfig {
   apiKey: string;
@@ -27,10 +27,12 @@ export class OpenAiCompatibleCompletionClient implements CompletionClient {
   }
 
   async complete(request: { model: string; body: Record<string, unknown>; idempotencyKey?: string; timeoutMs?: number; maxCompletionTokens?: number }): Promise<{ payload: Record<string, unknown>; usage: CompletionUsage }> {
+    const retries = assertValidRetries(this.config.retries ?? 3, "Completion API");
     const key = request.idempotencyKey ?? requestHash(this.endpoint, JSON.stringify(request.body));
     const cached = await this.config.cache?.readJson(key);
-    if (cached) return { payload: cached, usage: usageOf(cached) };
-    const retries = this.config.retries ?? 3;
+    if (cached && !Array.isArray(cached) && (cached.error === undefined || cached.error === null || cached.error === false)) {
+      return { payload: cached, usage: usageOf(cached) };
+    }
     const retryDelayMs = this.config.retryDelayMs ?? 500;
     const timeoutMs = request.timeoutMs ?? this.config.timeoutMs ?? 240_000;
     let body = "";
@@ -74,8 +76,14 @@ export class OpenAiCompatibleCompletionClient implements CompletionClient {
     }
     if (lastError !== null) throw lastError instanceof Error ? lastError : new Error(String(lastError));
     const parsed: unknown = JSON.parse(body);
-    if (!parsed || typeof parsed !== "object") throw new Error("Completion API returned a non-object response");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Completion API returned a non-object response");
+    }
     const payload = parsed as Record<string, unknown>;
+    if (payload.error !== undefined && payload.error !== null && payload.error !== false) {
+      const detail = typeof payload.error === "string" ? payload.error : JSON.stringify(payload.error);
+      throw new Error(`Completion API returned an error payload: ${detail.slice(0, 500)}`);
+    }
     await this.config.cache?.writeJson(key, payload);
     return { payload, usage: usageOf(payload) };
   }

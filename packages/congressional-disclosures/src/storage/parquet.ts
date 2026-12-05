@@ -43,6 +43,17 @@ function yearOf(row: Pick<PoliticalFilingRow, "availableAt">): number {
   return row.availableAt.getUTCFullYear();
 }
 
+function groupByYear<T extends { availableAt: Date }>(rows: readonly T[]): Map<number, T[]> {
+  const byYear = new Map<number, T[]>();
+  for (const row of rows) {
+    const year = yearOf(row);
+    const list = byYear.get(year);
+    if (list) list.push(row);
+    else byYear.set(year, [row]);
+  }
+  return byYear;
+}
+
 function sameIdentity(left: FilerIdentity, right: FilerIdentity | undefined): boolean {
   return right !== undefined && left.filerKey === right.filerKey && left.memberId === right.memberId &&
     left.displayName === right.displayName && left.identitySource === right.identitySource;
@@ -51,6 +62,18 @@ function sameIdentity(left: FilerIdentity, right: FilerIdentity | undefined): bo
 /** Production repository preserving NexusTrade's yearly manifest-published lake behavior. */
 export class ManifestParquetPoliticalRepository implements PoliticalRepository {
   constructor(private readonly port: ParquetLakePort) {}
+
+  private async readFilingsAndTrades(): Promise<{ filings: IdentifiedFilingRow[]; trades: IdentifiedTradeRow[] }> {
+    const [filingYears, tradeYears] = await Promise.all([
+      this.port.publishedYears(POLITICAL_FILINGS_PREFIX),
+      this.port.publishedYears(POLITICAL_TRADES_PREFIX),
+    ]);
+    const [filings, trades] = await Promise.all([
+      Promise.all(filingYears.map((year) => this.port.readFilings(year))),
+      Promise.all(tradeYears.map((year) => this.port.readTrades(year))),
+    ]);
+    return { filings: filings.flat(), trades: trades.flat() };
+  }
 
   async snapshot(): Promise<PoliticalLakeSnapshot> {
     const [filingYears, tradeYears, eventYears] = await Promise.all([
@@ -68,50 +91,123 @@ export class ManifestParquetPoliticalRepository implements PoliticalRepository {
 
   async replaceFilings(updates: readonly IdentifiedFilingRows[], runId: string): Promise<void> {
     if (updates.length === 0) return;
-    const snapshot = await this.snapshot();
+    const current = await this.readFilingsAndTrades();
     const replaced = new Set(updates.map((update) => filingKey(update.filing)));
     const affectedYears = new Set<number>();
-    for (const row of snapshot.filings) {
-      if (replaced.has(filingKey(row))) affectedYears.add(yearOf(row));
+    const touchedFilers = new Set<string>();
+    for (const row of current.filings) {
+      if (replaced.has(filingKey(row))) {
+        affectedYears.add(yearOf(row));
+        touchedFilers.add(row.filerKey);
+      }
     }
-    for (const row of snapshot.trades) {
-      if (replaced.has(filingKey(row))) affectedYears.add(row.availableAt.getUTCFullYear());
+    for (const row of current.trades) {
+      if (replaced.has(filingKey(row))) {
+        affectedYears.add(yearOf(row));
+        touchedFilers.add(row.filerKey);
+      }
     }
     for (const update of updates) {
       affectedYears.add(yearOf(update.filing));
-      for (const trade of update.trades) affectedYears.add(trade.availableAt.getUTCFullYear());
+      touchedFilers.add(update.filing.filerKey);
+      for (const trade of update.trades) {
+        affectedYears.add(yearOf(trade));
+        touchedFilers.add(trade.filerKey);
+      }
     }
-    const filings = [...snapshot.filings.filter((row) => !replaced.has(filingKey(row))), ...updates.map((update) => update.filing)];
-    const trades = [...snapshot.trades.filter((row) => !replaced.has(filingKey(row))), ...updates.flatMap((update) => update.trades)];
-    await this.publish(snapshot, filings, trades, affectedYears, runId);
+    const priorTouchedTradeYears = new Set<number>();
+    for (const row of current.trades) {
+      if (touchedFilers.has(row.filerKey)) priorTouchedTradeYears.add(yearOf(row));
+    }
+    const filings = [...current.filings.filter((row) => !replaced.has(filingKey(row))), ...updates.map((update) => update.filing)];
+    const trades = [...current.trades.filter((row) => !replaced.has(filingKey(row))), ...updates.flatMap((update) => update.trades)];
+    await this.publishDelta(filings, trades, affectedYears, touchedFilers, priorTouchedTradeYears, runId);
   }
 
   async reidentify(resolver: MemberResolver): Promise<number> {
-    const snapshot = await this.snapshot();
-    const identified = identifyPoliticalRows(snapshot.filings, snapshot.trades, resolver);
-    const moved = identified.filings.filter((filing, index) => !sameIdentity(filing, snapshot.filings[index]));
-    const movedTrades = identified.trades.filter((trade, index) => !sameIdentity(trade, snapshot.trades[index]));
-    if (moved.length === 0 && movedTrades.length === 0) return 0;
-    const years = new Set([...moved, ...movedTrades].map((row) => row.availableAt.getUTCFullYear()));
-    await this.publish(snapshot, identified.filings, identified.trades, years, `reidentify-${resolver.legislatorsCommit}`);
-    return moved.length;
+    const current = await this.readFilingsAndTrades();
+    const identified = identifyPoliticalRows(current.filings, current.trades, resolver);
+    const affectedYears = new Set<number>();
+    const touchedFilers = new Set<string>();
+    let movedFilings = 0;
+    let movedTrades = 0;
+    for (let index = 0; index < identified.filings.length; index += 1) {
+      const next = identified.filings[index]!;
+      const prev = current.filings[index];
+      if (!sameIdentity(next, prev)) {
+        movedFilings += 1;
+        affectedYears.add(yearOf(next));
+        touchedFilers.add(next.filerKey);
+        if (prev) touchedFilers.add(prev.filerKey);
+      }
+    }
+    for (let index = 0; index < identified.trades.length; index += 1) {
+      const next = identified.trades[index]!;
+      const prev = current.trades[index];
+      if (!sameIdentity(next, prev)) {
+        movedTrades += 1;
+        affectedYears.add(yearOf(next));
+        touchedFilers.add(next.filerKey);
+        if (prev) touchedFilers.add(prev.filerKey);
+      }
+    }
+    if (movedFilings === 0 && movedTrades === 0) return 0;
+    const priorTouchedTradeYears = new Set<number>();
+    for (const row of current.trades) {
+      if (touchedFilers.has(row.filerKey)) priorTouchedTradeYears.add(yearOf(row));
+    }
+    await this.publishDelta(
+      identified.filings,
+      identified.trades,
+      affectedYears,
+      touchedFilers,
+      priorTouchedTradeYears,
+      `reidentify-${resolver.legislatorsCommit}`,
+    );
+    return movedFilings;
   }
 
-  private async publish(
-    snapshot: PoliticalLakeSnapshot,
+  private async publishDelta(
     filings: readonly IdentifiedFilingRow[],
     trades: readonly IdentifiedTradeRow[],
     affectedYears: ReadonlySet<number>,
+    touchedFilers: ReadonlySet<string>,
+    priorTouchedTradeYears: ReadonlySet<number>,
     runId: string,
   ): Promise<void> {
-    for (const year of [...affectedYears].sort()) {
-      await this.port.publishFilings(year, filings.filter((row) => yearOf(row) === year), runId);
-      await this.port.publishTrades(year, trades.filter((row) => row.availableAt.getUTCFullYear() === year), runId);
+    const filingsByYear = groupByYear(filings);
+    const tradesByYear = groupByYear(trades);
+    for (const year of [...affectedYears].sort((a, b) => a - b)) {
+      await this.port.publishFilings(year, filingsByYear.get(year) ?? [], runId);
+      await this.port.publishTrades(year, tradesByYear.get(year) ?? [], runId);
     }
-    const events = buildPoliticalTradeEvents(trades, filings);
-    const eventYears = new Set([...snapshot.events.map((row) => row.availableAt.getUTCFullYear()), ...events.map((row) => row.availableAt.getUTCFullYear())]);
-    for (const year of [...eventYears].sort()) {
-      await this.port.publishEvents(year, events.filter((row) => row.availableAt.getUTCFullYear() === year), runId);
+
+    // Events never cross filers, so rebuilding only touched filers' events from their
+    // full trade history and merging into dirty event years is identical to a full rebuild
+    // while avoiding reading or republishing untouched event shards.
+    const touchedFilings = filings.filter((row) => touchedFilers.has(row.filerKey));
+    const touchedTrades = trades.filter((row) => touchedFilers.has(row.filerKey));
+    const rebuiltEvents = buildPoliticalTradeEvents(touchedTrades, touchedFilings);
+    const rebuiltEventsByYear = groupByYear(rebuiltEvents);
+
+    const publishedEventYears = new Set(await this.port.publishedYears(POLITICAL_TRADE_EVENTS_PREFIX));
+    const dirtyEventYears = new Set<number>(rebuiltEventsByYear.keys());
+    for (const year of priorTouchedTradeYears) {
+      if (publishedEventYears.has(year)) dirtyEventYears.add(year);
+    }
+    const sortedDirtyEventYears = [...dirtyEventYears].sort((a, b) => a - b);
+    const existingDirtyEvents = await Promise.all(
+      sortedDirtyEventYears.map((year) =>
+        publishedEventYears.has(year) ? this.port.readEvents(year) : Promise.resolve<PoliticalTradeEventRow[]>([])
+      ),
+    );
+    for (let index = 0; index < sortedDirtyEventYears.length; index += 1) {
+      const year = sortedDirtyEventYears[index]!;
+      const existing = existingDirtyEvents[index]!;
+      const retained = existing.filter((event) => !touchedFilers.has(event.filerKey));
+      const added = rebuiltEventsByYear.get(year) ?? [];
+      if (retained.length === existing.length && added.length === 0) continue;
+      await this.port.publishEvents(year, [...retained, ...added], runId);
     }
   }
 

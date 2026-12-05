@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { mkdir, rename, statfs, unlink, writeFile } from "node:fs/promises";
 import { dirname, posix, resolve } from "node:path";
 
-import { computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
+import { assertValidRetries, computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
 
 export const PUBLIC_CONGRESSIONAL_DATASET = "austin-starks/congressional-stock-trades";
 const DEFAULT_REVISION = "main";
@@ -247,8 +247,9 @@ async function fetchRequiredBytes(
   url: string,
   options: { timeoutMs: number; retries: number; retryDelayMs: number },
 ): Promise<Buffer> {
+  const retries = assertValidRetries(options.retries, "Dataset download");
   let last: unknown = null;
-  for (let attempt = 0; attempt <= options.retries; attempt += 1) {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
     const controller = new AbortController();
     let response: DownloadResponse;
     try {
@@ -329,12 +330,12 @@ export function datasetDownloadPlan(
 }
 
 function selectFiles(snapshot: CongressionalDatasetSnapshot, tableName?: string, year?: number): DatasetFile[] {
+  if (tableName !== undefined && !Object.prototype.hasOwnProperty.call(snapshot.tables, tableName)) {
+    throw new Error(`Unknown table ${tableName}. Available tables: ${Object.keys(snapshot.tables).join(", ")}`);
+  }
   const entries = tableName === undefined
     ? Object.entries(snapshot.tables)
     : [[tableName, snapshot.tables[tableName]] as const];
-  if (tableName !== undefined && snapshot.tables[tableName] === undefined) {
-    throw new Error(`Unknown table ${tableName}. Available tables: ${Object.keys(snapshot.tables).join(", ")}`);
-  }
   const selected: DatasetFile[] = [];
   for (const [name, table] of entries) {
     if (!table) throw new Error(`Dataset table ${name} is missing`);
@@ -353,7 +354,7 @@ export async function downloadCongressionalDataset(
   const fetcher = options.fetcher ?? ((url: string, init?: { signal?: AbortSignal }) => fetch(url, init));
   const retryOptions = {
     timeoutMs: options.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS,
-    retries: options.retries ?? DEFAULT_DOWNLOAD_RETRIES,
+    retries: assertValidRetries(options.retries ?? DEFAULT_DOWNLOAD_RETRIES, "Dataset download"),
     retryDelayMs: options.retryDelayMs ?? DEFAULT_DOWNLOAD_RETRY_DELAY_MS,
   };
   await mkdir(destination, { recursive: true });

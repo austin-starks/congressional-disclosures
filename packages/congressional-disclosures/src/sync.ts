@@ -20,7 +20,7 @@ import {
   type ReadPass,
   type ScanPageImages,
 } from "./extraction";
-import { identifyFilingRows } from "./identity/apply";
+import { identifyFilingRows, type IdentifiedFilingRows } from "./identity/apply";
 import type { MemberResolver } from "./identity/resolve";
 import { auditPoliticalIntegrity, type PoliticalIntegrityReport } from "./integrity";
 import { parseSlashDate } from "./lake/dates";
@@ -98,6 +98,8 @@ export interface SyncOptions {
   year?: number;
   chamber?: PoliticalChamber | "both";
   maxFilings?: number;
+  /** Number of extracted filings to batch per `repository.replaceFilings` commit (default 50). */
+  commitBatchSize?: number;
   acceptSenateTerms?: boolean;
   senateFirefoxPath?: string;
   dryRun?: boolean;
@@ -339,7 +341,9 @@ function senateReportYear(report: SenateSearchRow): number {
   return Number(submitted.slice(0, 4));
 }
 
-/** Discover official filings and commit each complete filing independently for resumability. */
+const DEFAULT_COMMIT_BATCH_SIZE = 50;
+
+/** Discover official filings and commit completed filings in checkpointed batches for resumability. */
 export async function syncPoliticalDisclosures(options: SyncOptions): Promise<SyncSummary> {
   const runId = randomUUID();
   const startedAt = new Date();
@@ -347,6 +351,10 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
   const model = options.model ?? "google/gemini-3.1-flash-lite";
   const chamber = options.chamber ?? "both";
   const max = options.maxFilings ?? Number.POSITIVE_INFINITY;
+  const commitBatchSize = options.commitBatchSize ?? DEFAULT_COMMIT_BATCH_SIZE;
+  if (!Number.isSafeInteger(commitBatchSize) || commitBatchSize < 1) {
+    throw new Error("commitBatchSize must be a positive integer");
+  }
   // New member data or overrides move identities of filings this run will not touch.
   if (!options.dryRun) await options.repository.reidentify(options.resolver);
   const existing = await options.repository.snapshot();
@@ -359,15 +367,27 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
   let failed = 0;
   let skipped = 0;
   const indexed: Array<{ chamber: PoliticalChamber; docId: string }> = [];
+  const pendingCommits: Array<{ rows: PoliticalFilingRows; identified: IdentifiedFilingRows }> = [];
+
+  const flushCommits = async (): Promise<void> => {
+    if (pendingCommits.length === 0) return;
+    const batch = pendingCommits.splice(0, pendingCommits.length);
+    if (!options.dryRun) {
+      await options.repository.replaceFilings(batch.map((item) => item.identified), runId);
+    }
+    for (const { rows } of batch) {
+      processed += 1;
+      rows.filing.extractionStatus === "ok" ? succeeded += 1 : failed += 1;
+      const detail = rows.dropped && rows.dropped.length > 0
+        ? `${rows.filing.extractionStatus} (${rows.dropped.length} sanitized: ${rows.dropped.join("; ")})`
+        : rows.filing.extractionStatus;
+      options.onProgress?.({ stage: "commit", chamber: rows.filing.chamber, docId: rows.filing.docId, message: detail });
+    }
+  };
 
   const commit = async (rows: PoliticalFilingRows): Promise<void> => {
-    if (!options.dryRun) await options.repository.replaceFilings([identifyFilingRows(rows, options.resolver)], runId);
-    processed += 1;
-    rows.filing.extractionStatus === "ok" ? succeeded += 1 : failed += 1;
-    const detail = rows.dropped && rows.dropped.length > 0
-      ? `${rows.filing.extractionStatus} (${rows.dropped.length} sanitized: ${rows.dropped.join("; ")})`
-      : rows.filing.extractionStatus;
-    options.onProgress?.({ stage: "commit", chamber: rows.filing.chamber, docId: rows.filing.docId, message: detail });
+    pendingCommits.push({ rows, identified: identifyFilingRows(rows, options.resolver) });
+    if (pendingCommits.length >= commitBatchSize) await flushCommits();
   };
 
   try {
@@ -409,6 +429,7 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
           options.onProgress?.({ stage: "extract", chamber: "house", docId: filing.docId, message: `failed: ${message(error)}` });
         }
       }
+      await flushCommits();
     }
 
     if (chamber !== "house" && planned < max) {
@@ -453,11 +474,13 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
             options.onProgress?.({ stage: "extract", chamber: "senate", docId, message: `failed: ${message(error)}` });
           }
         }
+        await flushCommits();
       } finally {
         await session?.close();
       }
     }
 
+    await flushCommits();
     const final = options.dryRun ? null : await options.repository.snapshot();
     const audit = final ? auditPoliticalIntegrity({
       now, filings: final.filings, trades: final.trades, events: final.events, indexed,
@@ -467,6 +490,7 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
     if (!options.dryRun) await options.repository.recordRun({ runId, startedAt, finishedAt: new Date(), status: audit?.passed === false ? "failed" : "ok", detail: JSON.stringify(summary) });
     return summary;
   } catch (error) {
+    await flushCommits().catch(() => undefined);
     if (!options.dryRun) await options.repository.recordRun({ runId, startedAt, finishedAt: new Date(), status: "failed", detail: message(error) });
     throw error;
   }

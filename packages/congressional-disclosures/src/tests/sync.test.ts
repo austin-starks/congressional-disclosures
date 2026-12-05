@@ -6,8 +6,16 @@ import JSZip from "jszip";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 
 import type { CompletionClient, CompletionUsage } from "../extraction";
+import type { IdentifiedFilingRow, IdentifiedTradeRow } from "../identity/apply";
+import {
+  POLITICAL_FILINGS_PREFIX,
+  POLITICAL_TRADE_EVENTS_PREFIX,
+  POLITICAL_TRADES_PREFIX,
+  type PoliticalTradeEventRow,
+} from "../lake/types";
 import { LocalCache } from "../runtime/cache";
 import { commandAvailable } from "../runtime/poppler";
+import { ManifestParquetPoliticalRepository, type ParquetLakePort } from "../storage/parquet";
 import { SQLitePoliticalRepository } from "../storage/sqlite";
 import { syncPoliticalDisclosures, type SyncHouseSource, type SyncSenateSource } from "../sync";
 import type { SenateSearchRow } from "../sources/senate";
@@ -408,5 +416,99 @@ describe("syncPoliticalDisclosures", () => {
     } finally {
       await repository.close();
     }
+  });
+
+  test("batches replaceFilings commits so syncing N filings does not republish Parquet shards N times", async () => {
+    const filingsByYear = new Map<number, IdentifiedFilingRow[]>();
+    const tradesByYear = new Map<number, IdentifiedTradeRow[]>();
+    const eventsByYear = new Map<number, PoliticalTradeEventRow[]>();
+    let eventPublishCalls = 0;
+    const port: ParquetLakePort = {
+      async publishedYears(prefix) {
+        if (prefix === POLITICAL_FILINGS_PREFIX) return [...filingsByYear.keys()].sort((a, b) => a - b);
+        if (prefix === POLITICAL_TRADES_PREFIX) return [...tradesByYear.keys()].sort((a, b) => a - b);
+        if (prefix === POLITICAL_TRADE_EVENTS_PREFIX) return [...eventsByYear.keys()].sort((a, b) => a - b);
+        return [];
+      },
+      async readFilings(year) { return [...(filingsByYear.get(year) ?? [])]; },
+      async readTrades(year) { return [...(tradesByYear.get(year) ?? [])]; },
+      async readEvents(year) { return [...(eventsByYear.get(year) ?? [])]; },
+      async publishFilings(year, rows) { filingsByYear.set(year, [...rows]); },
+      async publishTrades(year, rows) { tradesByYear.set(year, [...rows]); },
+      async publishEvents(year, rows) {
+        eventPublishCalls += 1;
+        eventsByYear.set(year, [...rows]);
+      },
+    };
+    const repository = new ManifestParquetPoliticalRepository(port);
+    const replaceSpy = jest.spyOn(repository, "replaceFilings");
+    const reports: SenateSearchRow[] = Array.from({ length: 5 }, (_, index) => ({
+      ...SENATE_ROW,
+      reportPath: `/search/view/ptr/5b2f0c3a-1d4e-4f5a-9b8c-7a6d5e4f3c2${index}/`,
+      submittedDate: `06/1${index + 1}/2024`,
+    }));
+
+    const summary = await syncPoliticalDisclosures({
+      resolver: testResolver(),
+      repository,
+      cache: new LocalCache(cachePath("parquet-batch")),
+      sinceYear: 2024,
+      chamber: "senate",
+      acceptSenateTerms: true,
+      now: NOW,
+      sources: {
+        senate: {
+          search: async () => reports,
+          fetchReportHtml: async () => SENATE_HTML,
+          fetchMedia: async () => { throw new Error("unexpected media fetch"); },
+        },
+      },
+    });
+    expect(summary.succeeded).toBe(5);
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+    expect(eventPublishCalls).toBe(1);
+    const snapshot = await repository.snapshot();
+    expect(snapshot.filings).toHaveLength(5);
+
+    // Explicit commitBatchSize: 2 checkpoints 5 new filings in 3 batches (2 + 2 + 1).
+    replaceSpy.mockClear();
+    eventPublishCalls = 0;
+    const moreReports: SenateSearchRow[] = Array.from({ length: 5 }, (_, index) => ({
+      ...SENATE_ROW,
+      reportPath: `/search/view/ptr/6b2f0c3a-1d4e-4f5a-9b8c-7a6d5e4f3c2${index}/`,
+      submittedDate: `06/2${index + 1}/2024`,
+    }));
+    const chunked = await syncPoliticalDisclosures({
+      resolver: testResolver(),
+      repository,
+      cache: new LocalCache(cachePath("parquet-batch-2")),
+      sinceYear: 2024,
+      chamber: "senate",
+      commitBatchSize: 2,
+      acceptSenateTerms: true,
+      now: NOW,
+      sources: {
+        senate: {
+          search: async () => [...reports, ...moreReports],
+          fetchReportHtml: async () => SENATE_HTML,
+          fetchMedia: async () => { throw new Error("unexpected media fetch"); },
+        },
+      },
+    });
+    expect(chunked.skipped).toBe(5);
+    expect(chunked.succeeded).toBe(5);
+    expect(replaceSpy).toHaveBeenCalledTimes(3);
+    expect(eventPublishCalls).toBe(3);
+
+    await expect(syncPoliticalDisclosures({
+      resolver: testResolver(),
+      repository,
+      cache: new LocalCache(cachePath("parquet-batch-bad")),
+      sinceYear: 2024,
+      chamber: "senate",
+      commitBatchSize: 0,
+      acceptSenateTerms: true,
+      now: NOW,
+    })).rejects.toThrow(/commitBatchSize must be a positive integer/);
   });
 });

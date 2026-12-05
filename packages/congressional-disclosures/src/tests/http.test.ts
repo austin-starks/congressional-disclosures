@@ -2,7 +2,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { fetchHouseIndexZip, fetchHousePtrPdf, HOUSE_INDEX_ZIP_MAX_BYTES, HOUSE_PTR_PDF_MAX_BYTES } from "../sources/house";
-import { DEFAULT_USER_AGENT, fetchWithRetry, parseRetryAfterMs, readResponseBuffer } from "../sources/http";
+import {
+  computeRetryDelayMs,
+  DEFAULT_USER_AGENT,
+  fetchBuffer,
+  fetchWithRetry,
+  parseRetryAfterMs,
+  readResponseBuffer,
+} from "../sources/http";
 
 describe("official-source HTTP client", () => {
   test("accepts an explicitly allowed redirect status", async () => {
@@ -76,14 +83,93 @@ describe("official-source HTTP client", () => {
     expect(DEFAULT_USER_AGENT).toBe(`congressional-disclosures/${pkg.version}`);
 
     const originalFetch = globalThis.fetch;
-    let capturedHeaders: Record<string, string> | undefined;
+    let capturedHeaders: Headers | undefined;
     globalThis.fetch = jest.fn(async (_url, init) => {
-      capturedHeaders = init?.headers as Record<string, string> | undefined;
+      capturedHeaders = new Headers(init?.headers);
       return new Response("ok", { status: 200 });
     }) as typeof fetch;
     try {
       await fetchWithRetry("https://example.test/ua", {}, { retries: 0 });
-      expect(capturedHeaders?.["User-Agent"]).toBe(`congressional-disclosures/${pkg.version}`);
+      expect(capturedHeaders?.get("User-Agent")).toBe(`congressional-disclosures/${pkg.version}`);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("merges Headers instances from options.headers and init.headers properly", async () => {
+    const originalFetch = globalThis.fetch;
+    let capturedHeaders: Headers | undefined;
+    globalThis.fetch = jest.fn(async (_url, init) => {
+      capturedHeaders = new Headers(init?.headers);
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    try {
+      await fetchWithRetry(
+        "https://example.test/headers",
+        { headers: new Headers({ "X-Init": "from-init", "X-Shared": "init-wins" }) },
+        { retries: 0, headers: new Headers({ "X-Option": "from-option", "X-Shared": "option-loses" }) },
+      );
+      expect(capturedHeaders?.get("User-Agent")).toBe(DEFAULT_USER_AGENT);
+      expect(capturedHeaders?.get("X-Option")).toBe("from-option");
+      expect(capturedHeaders?.get("X-Init")).toBe("from-init");
+      expect(capturedHeaders?.get("X-Shared")).toBe("init-wins");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("caps exponential retry backoff delay and rejects invalid retry budgets", async () => {
+    expect(computeRetryDelayMs(500, 30)).toBeLessThanOrEqual(60_000);
+    expect(computeRetryDelayMs(500, 1000)).toBeLessThanOrEqual(60_000);
+    expect(computeRetryDelayMs(500, 0, 999_999)).toBe(60_000);
+
+    const originalFetch = globalThis.fetch;
+    const mockFetch = jest.fn(async () => { throw new Error("unexpected fetch"); });
+    globalThis.fetch = mockFetch as typeof fetch;
+    try {
+      for (const badRetries of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await expect(fetchWithRetry("https://example.test/bad", {}, { retries: badRetries }))
+          .rejects.toThrow(/non-negative integer/);
+        await expect(fetchBuffer("https://example.test/bad", { retries: badRetries }))
+          .rejects.toThrow(/non-negative integer/);
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("fetchBuffer retries mid-body resets while failing immediately on oversized responses", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: new Headers(),
+          arrayBuffer: async () => {
+            throw new Error("ECONNRESET mid-body");
+          },
+        } as unknown as Response;
+      }
+      return new Response("recovered-payload", { status: 200 });
+    }) as typeof fetch;
+    try {
+      const buffer = await fetchBuffer("https://example.test/body-reset", { retries: 2, retryDelayMs: 1 });
+      expect(buffer.toString("utf8")).toBe("recovered-payload");
+      expect(calls).toBe(2);
+
+      const oversizedFetch = jest.fn(async () => new Response("too-big", {
+        status: 200,
+        headers: { "content-length": "100" },
+      }));
+      globalThis.fetch = oversizedFetch as typeof fetch;
+      await expect(fetchBuffer("https://example.test/oversized", { retries: 3, retryDelayMs: 1, maxBytes: 10 }))
+        .rejects.toThrow("Response exceeded 10 bytes");
+      expect(oversizedFetch).toHaveBeenCalledTimes(1);
     } finally {
       globalThis.fetch = originalFetch;
     }

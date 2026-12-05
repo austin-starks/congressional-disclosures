@@ -124,27 +124,35 @@ describe("ptrConsensus", () => {
     expect(decisions[3]!.result.error).toBe("first two extraction reads disagreed and no later read ran");
   });
 
-  it("preserves non-empty transaction_description option comments when one agreeing read misses them", () => {
-    const first = new Map([
-      ["opt", read("opt", [row({ transaction_description: null })])],
+  it("requires agreement on normalized transaction_description and arbitrates option-term disagreements", () => {
+    // Whitespace and casing differences normalize identically and agree.
+    const sameFirst = new Map([
+      ["opt-norm", read("opt-norm", [row({ transaction_description: "50 NVDA Dec 2024 $120 calls" })])],
     ]);
-    const second = new Map([
-      ["opt", read("opt", [row({ transaction_description: "50 NVDA Dec 2024 $120 calls" })])],
+    const sameSecond = new Map([
+      ["opt-norm", read("opt-norm", [row({ transaction_description: "  50 NVDA  Dec 2024 $120 CALLS " })])],
     ]);
-    const [agreed] = decidePtrConsensus(["opt"], [first, second]);
-    expect(agreed!.outcome).toBe("agreed");
-    expect(agreed!.result.rows[0]!.transaction_description).toBe("50 NVDA Dec 2024 $120 calls");
+    const [normalized] = decidePtrConsensus(["opt-norm"], [sameFirst, sameSecond]);
+    expect(normalized!.outcome).toBe("agreed");
 
-    const third = new Map([
-      ["arb", read("arb", [row({ transaction_type_code: "S", transaction_description: null })])],
-    ]);
-    const [arbitrated] = decidePtrConsensus(["arb"], [
-      new Map([["arb", read("arb", [row({ transaction_type_code: "P" })])]]),
-      new Map([["arb", read("arb", [row({ transaction_type_code: "S", transaction_description: "Sold 100 AAPL $200 puts exp 01/17/25" })])]]),
-      third,
-    ]);
-    expect(arbitrated!.outcome).toBe("arbitrated");
-    expect(arbitrated!.result.rows[0]!.transaction_description).toBe("Sold 100 AAPL $200 puts exp 01/17/25");
+    // Reads disagreeing on put vs call, strike, expiration, or missing description must NOT agree.
+    for (const [leftDesc, rightDesc] of [
+      ["50 NVDA Dec 2024 $120 calls", "50 NVDA Dec 2024 $120 puts"],
+      ["50 NVDA Dec 2024 $120 calls", "50 NVDA Dec 2024 $125 calls"],
+      ["Sold 100 AAPL $200 puts exp 01/17/25", "Sold 100 AAPL $200 puts exp 02/21/25"],
+      [null, "50 NVDA Dec 2024 $120 calls"],
+    ] as const) {
+      const first = new Map([["opt", read("opt", [row({ transaction_description: leftDesc })])]]);
+      const second = new Map([["opt", read("opt", [row({ transaction_description: rightDesc })])]]);
+      expect(idsNeedingThirdRead(["opt"], first, second)).toEqual(["opt"]);
+      const [unresolved] = decidePtrConsensus(["opt"], [first, second]);
+      expect(unresolved!.outcome).toBe("failed");
+
+      const third = new Map([["opt", read("opt", [row({ transaction_description: rightDesc })])]]);
+      const [arbitrated] = decidePtrConsensus(["opt"], [first, second, third]);
+      expect(arbitrated!.outcome).toBe("arbitrated");
+      expect(arbitrated!.result.rows[0]!.transaction_description).toBe(rightDesc);
+    }
   });
 
   it("lets a later read decide by agreeing with any earlier read", () => {
@@ -270,22 +278,108 @@ describe("ptrConsensus", () => {
       expect(disagreed!.result.error).toContain("amendedReportDate");
     });
 
-    it("preserves non-empty transaction_description during row-window voting", () => {
+    it("arbitrates transaction_description during row-window voting when two reads agree on normalized description", () => {
       const [decision] = decidePtrConsensus(
         ["w"],
         [
-          once(read("w", [row({ ocr_rows: [4], transaction_description: null }), s5, b6])),
+          once(read("w", [row({ ocr_rows: [4], transaction_description: "20 MSFT $400 calls exp 06/20/25" }), s5, b6])),
           once(read("w", [
-            row({ ocr_rows: [4], transaction_description: "20 MSFT $400 calls exp 06/20/25" }),
+            row({ ocr_rows: [4], transaction_description: "20 MSFT  $400 CALLS exp 06/20/25" }),
             row({ transaction_type_code: "P", ocr_rows: [5] }),
             b6,
           ])),
-          once(read("w", [row({ amount_low: 15001, amount_high: 50000, ocr_rows: [4] }), s5, row({ ocr_rows: [6] })])),
+          once(read("w", [row({ ocr_rows: [4], transaction_description: "20 MSFT $400 puts exp 06/20/25" }), s5, row({ ocr_rows: [6] })])),
         ],
         windows
       );
       expect(decision!.outcome).toBe("arbitrated");
       expect(decision!.result.rows[0]!.transaction_description).toBe("20 MSFT $400 calls exp 06/20/25");
+    });
+
+    it("fails consensus on a 2-row, 4-read 2-vs-2 split instead of emitting both conflicting versions", () => {
+      const twoRowWindow = new Map([["w", { first: 4, last: 5, rowCount: 5 }]]);
+      const p4Row = row({ transaction_type_code: "P", ocr_rows: [4] });
+      const s4Row = row({ transaction_type_code: "S", ocr_rows: [4] });
+      const p5Row = row({ transaction_type_code: "P", ocr_rows: [5] });
+      const s5Row = row({ transaction_type_code: "S", ocr_rows: [5] });
+
+      const [decision] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [p4Row, p5Row])),
+          once(read("w", [p4Row, s5Row])),
+          once(read("w", [s4Row, p5Row])),
+          once(read("w", [s4Row, s5Row])),
+        ],
+        twoRowWindow
+      );
+      expect(decision!.outcome).toBe("failed");
+      expect(decision!.result.rows).toEqual([]);
+      expect(decision!.result.error).toContain("tied");
+      expect(decision!.result.error).toContain("R4");
+      expect(decision!.result.error).toContain("R5");
+    });
+
+    it("selects the unique 3-vs-2 winner across 5 reads without duplicating the minority version", () => {
+      const twoRowWindow = new Map([["w", { first: 4, last: 5, rowCount: 5 }]]);
+      const p4Row = row({ transaction_type_code: "P", ocr_rows: [4] });
+      const s4Row = row({ transaction_type_code: "S", ocr_rows: [4] });
+      const p5Row = row({ transaction_type_code: "P", ocr_rows: [5] });
+      const s5Row = row({ transaction_type_code: "S", ocr_rows: [5] });
+      const e5Row = row({ transaction_type_code: "E", ocr_rows: [5] });
+
+      const [decision] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [p4Row, p5Row])),
+          once(read("w", [p4Row, s5Row])),
+          once(read("w", [p4Row, e5Row])),
+          once(read("w", [s4Row, p5Row])),
+          once(read("w", [s4Row, p5Row])),
+        ],
+        twoRowWindow
+      );
+      // Note: reads 4 and 5 agree as whole reads; test non-whole-read 3-vs-2 by making read 5 differ on R5:
+      expect(decision!.outcome).toBe("arbitrated");
+
+      const [voted] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [p4Row, p5Row])),
+          once(read("w", [p4Row, s5Row])),
+          once(read("w", [p4Row, e5Row])),
+          once(read("w", [s4Row, p5Row])),
+          once(read("w", [s4Row, row({ transaction_type_code: "P", amount_low: 15001, amount_high: 50000, ocr_rows: [5] })])),
+        ],
+        twoRowWindow
+      );
+      expect(voted!.outcome).toBe("arbitrated");
+      expect(voted!.result.rows).toHaveLength(2);
+      expect(summary(voted!.result)).toEqual([
+        ["P", 1001, [4]],
+        ["P", 1001, [5]],
+      ]);
+    });
+
+    it("still supports two distinct transactions legitimately sharing one joined OCR row", () => {
+      const singleRowWindow = new Map([["w", { first: 4, last: 5, rowCount: 5 }]]);
+      const txA = row({ ticker: "AAPL", ocr_rows: [4] });
+      const txB = row({ ticker: "MSFT", ocr_rows: [4] });
+      const [decision] = decidePtrConsensus(
+        ["w"],
+        [
+          once(read("w", [txA, txB, s5])),
+          once(read("w", [txA, txB, row({ transaction_type_code: "P", ocr_rows: [5] })])),
+          once(read("w", [row({ ticker: "NVDA", ocr_rows: [4] }), s5])),
+        ],
+        singleRowWindow
+      );
+      expect(decision!.outcome).toBe("arbitrated");
+      expect(decision!.result.rows).toHaveLength(3);
+      expect(decision!.result.rows.filter((r) => JSON.stringify(r.ocr_rows) === "[4]").map((r) => r.ticker).sort()).toEqual([
+        "AAPL",
+        "MSFT",
+      ]);
     });
   });
 });

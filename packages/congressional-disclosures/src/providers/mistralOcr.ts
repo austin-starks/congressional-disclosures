@@ -1,5 +1,5 @@
 import { LocalCache, requestHash } from "../runtime/cache";
-import { computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
+import { assertValidRetries, computeRetryDelayMs, isRetryableHttpStatus, parseRetryAfterMs } from "../sources/http";
 
 export interface OcrPageResult {
   markdown: string;
@@ -47,10 +47,10 @@ export class MistralOcrClient implements OcrClient {
   }
 
   private async request(document: Record<string, unknown>, cacheBytes: Buffer, label: string): Promise<OcrPageResult[]> {
+    const retries = assertValidRetries(this.config.retries ?? 3, "Mistral OCR");
     const key = `mistral-ocr-${requestHash(this.model, label, cacheBytes)}`;
     const cached = await this.config.cache?.readJson(key);
-    if (cached) return pagesOf(cached);
-    const retries = this.config.retries ?? 3;
+    if (cached && !Array.isArray(cached)) return pagesOf(cached);
     const retryDelayMs = this.config.retryDelayMs ?? 500;
     const timeoutMs = this.config.timeoutMs ?? 180_000;
     let text = "";
@@ -88,10 +88,13 @@ export class MistralOcrClient implements OcrClient {
     }
     if (lastError !== null) throw lastError instanceof Error ? lastError : new Error(String(lastError));
     const parsed: unknown = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object") throw new Error("Mistral OCR returned a non-object response");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Mistral OCR returned a non-object response");
+    }
     const payload = parsed as Record<string, unknown>;
+    const pages = pagesOf(payload);
     await this.config.cache?.writeJson(key, payload);
-    return pagesOf(payload);
+    return pages;
   }
 
   async readImage(image: Buffer, label: string): Promise<OcrPageResult> {

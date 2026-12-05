@@ -119,4 +119,87 @@ describe("provider HTTP retry behavior", () => {
     expect(result.usage).toEqual({ promptTokens: 4, completionTokens: 2, totalTokens: 6 });
     expect(calls).toBe(2);
   });
+
+  test("OpenAiCompatibleCompletionClient does not cache HTTP 200 error objects or array payloads", async () => {
+    const temp = await mkdtemp(join(tmpdir(), "congressional-openai-poison-"));
+    try {
+      const cache = new LocalCache(temp);
+      let calls = 0;
+      globalThis.fetch = jest.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: { code: 502, message: "upstream failure" } }), { status: 200 });
+        }
+        if (calls === 2) {
+          return new Response(JSON.stringify([{ unexpected: true }]), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "{\"ok\":true}" } }],
+          usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+        }), { status: 200 });
+      }) as typeof fetch;
+
+      const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", cache, retries: 0 });
+      await expect(client.complete({ model: "test-model", body: { messages: [] }, idempotencyKey: "k1" }))
+        .rejects.toThrow(/error payload/);
+      await expect(client.complete({ model: "test-model", body: { messages: [] }, idempotencyKey: "k1" }))
+        .rejects.toThrow(/non-object/);
+
+      // Because neither invalid payload was cached, the third call fetches and succeeds.
+      const recovered = await client.complete({ model: "test-model", body: { messages: [] }, idempotencyKey: "k1" });
+      expect(recovered.usage.totalTokens).toBe(5);
+      expect(calls).toBe(3);
+
+      // Now cached valid response is reused without hitting fetch again.
+      const cached = await client.complete({ model: "test-model", body: { messages: [] }, idempotencyKey: "k1" });
+      expect(cached.usage.totalTokens).toBe(5);
+      expect(calls).toBe(3);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("MistralOcrClient validates pagesOf(payload) before writing to cache", async () => {
+    const temp = await mkdtemp(join(tmpdir(), "congressional-mistral-poison-"));
+    try {
+      const cache = new LocalCache(temp);
+      let calls = 0;
+      globalThis.fetch = jest.fn(async () => {
+        calls += 1;
+        if (calls === 1) return new Response(JSON.stringify({ error: "overloaded" }), { status: 200 });
+        if (calls === 2) return new Response(JSON.stringify([{ markdown: "array" }]), { status: 200 });
+        return new Response(JSON.stringify({ pages: [{ markdown: "valid markdown" }] }), { status: 200 });
+      }) as typeof fetch;
+
+      const client = new MistralOcrClient({ apiKey: "test-key", cache, retries: 0 });
+      await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/no pages array/);
+      await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/non-object/);
+
+      const recovered = await client.readImage(PNG_HEADER, "poison-page");
+      expect(recovered.markdown).toBe("valid markdown");
+      expect(calls).toBe(3);
+
+      const cached = await client.readImage(PNG_HEADER, "poison-page");
+      expect(cached.markdown).toBe("valid markdown");
+      expect(calls).toBe(3);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("provider clients reject invalid retry budgets before issuing requests", async () => {
+    const mockFetch = jest.fn(async () => { throw new Error("unexpected fetch"); });
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    for (const badRetries of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const openai = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: badRetries });
+      await expect(openai.complete({ model: "test-model", body: { messages: [] } }))
+        .rejects.toThrow(/non-negative integer/);
+
+      const mistral = new MistralOcrClient({ apiKey: "test-key", retries: badRetries });
+      await expect(mistral.readImage(PNG_HEADER, "bad-retries"))
+        .rejects.toThrow(/non-negative integer/);
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
 });

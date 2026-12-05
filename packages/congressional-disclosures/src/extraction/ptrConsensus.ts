@@ -31,6 +31,11 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+function normalizedDescription(value: unknown): string | null {
+  const raw = text(value);
+  return raw === null ? null : raw.replace(/\s+/g, " ").toLowerCase();
+}
+
 /** The row fields two reads must agree on, in the order `ptrRowSignatureFields` returns them. */
 export const PTR_ROW_SIGNATURE_FIELDS = [
   "transaction_type_code",
@@ -44,6 +49,7 @@ export const PTR_ROW_SIGNATURE_FIELDS = [
   "partial_sale",
   "source_transaction_id",
   "filing_status",
+  "transaction_description",
   "ocr_rows",
 ] as const;
 
@@ -63,6 +69,7 @@ export function ptrRowSignatureFields(row: Record<string, unknown>): unknown[] {
     typeof row.partial_sale === "boolean" ? row.partial_sale : null,
     text(row.source_transaction_id),
     text(row.filing_status)?.toLowerCase() ?? null,
+    normalizedDescription(row.transaction_description),
     cited,
   ];
 }
@@ -126,12 +133,10 @@ export function firstCitedRow(row: Record<string, unknown>): number {
   return Array.isArray(cited) && cited.length > 0 ? Number(cited[0]) : Number.MAX_SAFE_INTEGER;
 }
 
-/** Row labels that at least two reads put in the same list. */
-function sharedRows(reads: readonly PtrDocumentResult[], pick: (read: PtrDocumentResult) => readonly number[]): number[] {
-  const lists = reads.map((read) => new Set(pick(read)));
-  return [...new Set(lists.flatMap((list) => [...list]))]
-    .filter((row) => lists.filter((list) => list.has(row)).length >= 2)
-    .sort((a, b) => a - b);
+function citedOcrRows(row: Record<string, unknown>): number[] {
+  return Array.isArray(row.ocr_rows)
+    ? [...new Set(row.ocr_rows.filter((value): value is number => Number.isInteger(value)))].sort((a, b) => a - b)
+    : [];
 }
 
 /** Preserve non-empty option/comment descriptions from an agreeing peer read when the primary omitted them. */
@@ -159,6 +164,28 @@ function mergeAgreedDocument(primary: PtrDocumentResult, peers: readonly PtrDocu
   return changed ? { ...primary, rows } : primary;
 }
 
+type RowDisposition =
+  | { kind: "rows"; signatures: string[] }
+  | { kind: "non_transaction" }
+  | { kind: "continuation" };
+
+function uniqueWinningKey(counts: ReadonlyMap<string, number>): { winner: string } | { tie: true } | { none: true } {
+  let topCount = 0;
+  const winners: string[] = [];
+  for (const [key, count] of counts.entries()) {
+    if (count > topCount) {
+      topCount = count;
+      winners.length = 0;
+      winners.push(key);
+    } else if (count === topCount) {
+      winners.push(key);
+    }
+  }
+  if (topCount < 2) return { none: true };
+  if (winners.length !== 1) return { tie: true };
+  return { winner: winners[0]! };
+}
+
 function voteWindow(
   id: string,
   window: PtrRowWindow,
@@ -166,49 +193,108 @@ function voteWindow(
 ): { result: PtrDocumentResult } | { error: string } {
   const usable = reads.filter((read) => !read.error);
   if (usable.length < 2) return { error: "fewer than two reads passed their own checks" };
-  const signatures = usable.map((read) => read.rows.map(rowSignature));
-  const counts = signatures.map(countValues);
-  const kept = new Map<string, number>();
-  const rows: Array<Record<string, unknown>> = [];
-  usable.forEach((read, readIndex) => {
-    read.rows.forEach((row, rowIndex) => {
-      const signature = signatures[readIndex]![rowIndex]!;
-      // Copies of a transaction that at least two reads share: the second-highest count.
-      const shared = counts.map((count) => count.get(signature) ?? 0).sort((a, b) => b - a)[1] ?? 0;
-      const copies = kept.get(signature) ?? 0;
-      if (copies < shared) {
-        let merged = row;
-        if (text(merged.transaction_description) === null) {
-          for (let peerReadIndex = 0; peerReadIndex < usable.length; peerReadIndex += 1) {
-            if (peerReadIndex === readIndex) continue;
-            const peerRead = usable[peerReadIndex]!;
-            const peerSignatures = signatures[peerReadIndex]!;
-            let seenInPeer = 0;
-            for (let peerRowIndex = 0; peerRowIndex < peerSignatures.length; peerRowIndex += 1) {
-              if (peerSignatures[peerRowIndex] !== signature) continue;
-              if (seenInPeer === copies) {
-                merged = mergeAgreedRow(merged, peerRead.rows[peerRowIndex]!);
-                break;
-              }
-              seenInPeer += 1;
-            }
-            if (text(merged.transaction_description) !== null) break;
-          }
-        }
-        rows.push(merged);
-        kept.set(signature, copies + 1);
+
+  const rowBySignature = new Map<string, Record<string, unknown>>();
+  const citedBySignature = new Map<string, number[]>();
+  const readDispositions = usable.map((read) => {
+    const byOcrRow = new Map<number, string[]>();
+    for (const row of read.rows) {
+      const signature = rowSignature(row);
+      if (!rowBySignature.has(signature)) {
+        rowBySignature.set(signature, row);
+        citedBySignature.set(signature, citedOcrRows(row));
       }
-    });
+      for (const ocrRow of citedOcrRows(row)) {
+        const list = byOcrRow.get(ocrRow);
+        if (list) list.push(signature);
+        else byOcrRow.set(ocrRow, [signature]);
+      }
+    }
+    for (const list of byOcrRow.values()) list.sort();
+    return {
+      byOcrRow,
+      nonTransaction: new Set(read.nonTransactionRows),
+      continuation: new Set(read.continuationRows),
+    };
   });
+
+  const nonTransactionRows: number[] = [];
+  const continuationRows: number[] = [];
+  const winningSigsByOcrRow = new Map<number, string[]>();
+  const tiedRows: number[] = [];
+  const noConsensusRows: number[] = [];
+
+  for (let ocrRow = window.first; ocrRow <= window.last; ocrRow += 1) {
+    const voteCounts = new Map<string, number>();
+    const dispositionByKey = new Map<string, RowDisposition>();
+    for (const readDisp of readDispositions) {
+      const sigs = readDisp.byOcrRow.get(ocrRow);
+      let disposition: RowDisposition | null = null;
+      if (sigs && sigs.length > 0) disposition = { kind: "rows", signatures: sigs };
+      else if (readDisp.nonTransaction.has(ocrRow)) disposition = { kind: "non_transaction" };
+      else if (readDisp.continuation.has(ocrRow)) disposition = { kind: "continuation" };
+      if (!disposition) continue;
+      const key = JSON.stringify(disposition);
+      dispositionByKey.set(key, disposition);
+      voteCounts.set(key, (voteCounts.get(key) ?? 0) + 1);
+    }
+    const decision = uniqueWinningKey(voteCounts);
+    if ("tie" in decision) {
+      tiedRows.push(ocrRow);
+      continue;
+    }
+    if ("none" in decision) {
+      noConsensusRows.push(ocrRow);
+      continue;
+    }
+    const winning = dispositionByKey.get(decision.winner);
+    if (!winning) {
+      noConsensusRows.push(ocrRow);
+      continue;
+    }
+    if (winning.kind === "non_transaction") nonTransactionRows.push(ocrRow);
+    else if (winning.kind === "continuation") continuationRows.push(ocrRow);
+    else winningSigsByOcrRow.set(ocrRow, winning.signatures);
+  }
+
+  if (tiedRows.length > 0) {
+    return { error: `reads tied on ${tiedRows.map((ocrRow) => `R${ocrRow}`).join(", ")}` };
+  }
+  if (noConsensusRows.length > 0) {
+    return { error: `no consensus on ${noConsensusRows.map((ocrRow) => `R${ocrRow}`).join(", ")}` };
+  }
+
+  const selectedMultiplicity = new Map<string, number>();
+  for (const [ocrRow, sigs] of winningSigsByOcrRow.entries()) {
+    const countsAtRow = countValues(sigs);
+    for (const [signature, multiplicity] of countsAtRow.entries()) {
+      const cited = citedBySignature.get(signature) ?? [];
+      for (const peerRow of cited) {
+        if (peerRow < window.first || peerRow > window.last) continue;
+        const peerSigs = winningSigsByOcrRow.get(peerRow);
+        const peerCount = peerSigs ? peerSigs.filter((candidate) => candidate === signature).length : 0;
+        if (peerCount !== multiplicity) {
+          return { error: `inconsistent multi-row consensus across R${ocrRow} and R${peerRow}` };
+        }
+      }
+      selectedMultiplicity.set(signature, multiplicity);
+    }
+  }
+
+  const rows: Array<Record<string, unknown>> = [];
+  for (const [signature, multiplicity] of selectedMultiplicity.entries()) {
+    const representative = rowBySignature.get(signature);
+    if (!representative) continue;
+    for (let copy = 0; copy < multiplicity; copy += 1) rows.push(representative);
+  }
   rows.sort((left, right) => firstCitedRow(left) - firstCitedRow(right));
-  const nonTransactionRows = sharedRows(usable, (read) => read.nonTransactionRows);
-  const continuationRows = sharedRows(usable, (read) => read.continuationRows);
+
   const coverage = ocrCoverageError({ sourceId: id, window, rows, nonTransactionRows, continuationRows });
   if (coverage) return { error: coverage };
   const amendedCounts = countValues(usable.map((read) => JSON.stringify(amendedReportDateKey(read))));
-  const sharedAmended = [...amendedCounts.entries()].filter(([, count]) => count >= 2);
-  if (sharedAmended.length !== 1) return { error: "reads disagreed on amendedReportDate" };
-  const agreedAmendedKey = JSON.parse(sharedAmended[0]![0]) as string | null;
+  const amendedDecision = uniqueWinningKey(amendedCounts);
+  if (!("winner" in amendedDecision)) return { error: "reads disagreed on amendedReportDate" };
+  const agreedAmendedKey = JSON.parse(amendedDecision.winner) as string | null;
   const amendedSource = usable.find((read) => amendedReportDateKey(read) === agreedAmendedKey) ?? usable[0]!;
   return {
     result: {
