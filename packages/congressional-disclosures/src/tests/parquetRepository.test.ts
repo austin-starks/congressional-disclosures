@@ -200,4 +200,43 @@ describe("ManifestParquetPoliticalRepository", () => {
     expect(store.events.get(2024)?.[0]?.supersededAt).toEqual(pelosi2026Amendment.filing.availableAt);
     expect(store.events.get(2026)).toHaveLength(2);
   });
+
+  test("deduplicates duplicate chamber:docId updates within a single replaceFilings batch (last-wins)", async () => {
+    const store = inMemoryParquetPort();
+    const repo = new ManifestParquetPoliticalRepository(store.port);
+
+    const firstVersion = identifiedRowsFixture({
+      filing: {
+        docId: "20099999",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        extractionStatus: "failed",
+        extractedRows: 0,
+      },
+      trades: [],
+    });
+    const secondVersion = identifiedRowsFixture({
+      filing: {
+        docId: "20099999",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        extractionStatus: "ok",
+        extractedRows: 1,
+      },
+      trades: [{
+        printedTicker: "AAPL",
+        amountBracket: "$50,001 - $100,000",
+        amountLow: 50_001,
+        amountHigh: 100_000,
+      }],
+    });
+
+    await repo.replaceFilings([firstVersion, secondVersion], "run-dup");
+    const snapshot = await repo.snapshot();
+    expect(snapshot.filings).toHaveLength(1);
+    expect(snapshot.filings[0]?.extractionStatus).toBe("ok");
+    expect(snapshot.trades).toHaveLength(1);
+    expect(snapshot.trades[0]?.amountLow).toBe(50_001);
+    expect(snapshot.events).toHaveLength(1);
+  });
 });

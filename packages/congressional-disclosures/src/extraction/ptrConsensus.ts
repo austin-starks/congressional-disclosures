@@ -139,31 +139,6 @@ function citedOcrRows(row: Record<string, unknown>): number[] {
     : [];
 }
 
-/** Preserve non-empty option/comment descriptions from an agreeing peer read when the primary omitted them. */
-function mergeAgreedRow(primary: Record<string, unknown>, peer: Record<string, unknown>): Record<string, unknown> {
-  if (text(primary.transaction_description) !== null) return primary;
-  if (text(peer.transaction_description) === null) return primary;
-  return { ...primary, transaction_description: peer.transaction_description };
-}
-
-function mergeAgreedDocument(primary: PtrDocumentResult, peers: readonly PtrDocumentResult[]): PtrDocumentResult {
-  let changed = false;
-  const rows = primary.rows.map((row, index) => {
-    let merged = row;
-    for (const peer of peers) {
-      const peerRow = peer.rows[index];
-      if (!peerRow) continue;
-      const next = mergeAgreedRow(merged, peerRow);
-      if (next !== merged) {
-        merged = next;
-        changed = true;
-      }
-    }
-    return merged;
-  });
-  return changed ? { ...primary, rows } : primary;
-}
-
 type RowDisposition =
   | { kind: "rows"; signatures: string[] }
   | { kind: "non_transaction" }
@@ -334,16 +309,13 @@ export function decidePtrConsensus(
   return ids.map((id): PtrConsensusDecision => {
     const all = reads.map((read) => read.get(id));
     const [a, b] = all;
-    if (a && b && readsAgree(a, b)) return { id, outcome: "agreed", result: mergeAgreedDocument(a, [b]) };
+    if (a && b && readsAgree(a, b)) return { id, outcome: "agreed", result: a };
     const later = all.slice(2);
     if (!later.some(Boolean)) return failed(id, "first two extraction reads disagreed and no later read ran");
     for (const [offset, read] of later.entries()) {
       if (!read) continue;
-      const agreeingEarlier = all
-        .slice(0, offset + 2)
-        .filter((earlier): earlier is PtrDocumentResult => Boolean(earlier && readsAgree(read, earlier)));
-      if (agreeingEarlier.length > 0) {
-        return { id, outcome: "arbitrated", result: mergeAgreedDocument(read, agreeingEarlier) };
+      if (all.slice(0, offset + 2).some((earlier) => Boolean(earlier && readsAgree(read, earlier)))) {
+        return { id, outcome: "arbitrated", result: read };
       }
     }
     const present = all.filter((read): read is PtrDocumentResult => Boolean(read));

@@ -368,13 +368,20 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
   let skipped = 0;
   const indexed: Array<{ chamber: PoliticalChamber; docId: string }> = [];
   const pendingCommits: Array<{ rows: PoliticalFilingRows; identified: IdentifiedFilingRows }> = [];
+  let commitFailed = false;
 
   const flushCommits = async (): Promise<void> => {
     if (pendingCommits.length === 0) return;
-    const batch = pendingCommits.splice(0, pendingCommits.length);
+    const batch = [...pendingCommits];
     if (!options.dryRun) {
-      await options.repository.replaceFilings(batch.map((item) => item.identified), runId);
+      try {
+        await options.repository.replaceFilings(batch.map((item) => item.identified), runId);
+      } catch (error) {
+        commitFailed = true;
+        throw error;
+      }
     }
+    pendingCommits.splice(0, batch.length);
     for (const { rows } of batch) {
       processed += 1;
       rows.filing.extractionStatus === "ok" ? succeeded += 1 : failed += 1;
@@ -419,15 +426,19 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
           continue;
         }
         options.onProgress?.({ stage: "download", chamber: "house", docId: filing.docId, message: "downloading official PDF" });
+        let extracted: PoliticalFilingRows | undefined;
         try {
           const pdf = await houseSource.fetchPdf(filing);
           options.onProgress?.({ stage: "extract", chamber: "house", docId: filing.docId, message: "extracting filing" });
-          if (options.completion) await commit(await extractHouse(filing, pdf, options.completion, options.ocr, model, options.cache, now));
+          if (options.completion) {
+            extracted = await extractHouse(filing, pdf, options.completion, options.ocr, model, options.cache, now);
+          }
         } catch (error) {
           processed += 1;
           failed += 1;
           options.onProgress?.({ stage: "extract", chamber: "house", docId: filing.docId, message: `failed: ${message(error)}` });
         }
+        if (extracted) await commit(extracted);
       }
       await flushCommits();
     }
@@ -466,13 +477,15 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
             continue;
           }
           options.onProgress?.({ stage: "download", chamber: "senate", docId, message: "downloading official report" });
+          let extracted: PoliticalFilingRows | undefined;
           try {
-            await commit(await extractSenate(report, senateSource, options.completion, options.ocr, model, options.cache, now));
+            extracted = await extractSenate(report, senateSource, options.completion, options.ocr, model, options.cache, now);
           } catch (error) {
             processed += 1;
             failed += 1;
             options.onProgress?.({ stage: "extract", chamber: "senate", docId, message: `failed: ${message(error)}` });
           }
+          if (extracted) await commit(extracted);
         }
         await flushCommits();
       } finally {
@@ -490,7 +503,7 @@ export async function syncPoliticalDisclosures(options: SyncOptions): Promise<Sy
     if (!options.dryRun) await options.repository.recordRun({ runId, startedAt, finishedAt: new Date(), status: audit?.passed === false ? "failed" : "ok", detail: JSON.stringify(summary) });
     return summary;
   } catch (error) {
-    await flushCommits().catch(() => undefined);
+    if (!commitFailed) await flushCommits().catch(() => undefined);
     if (!options.dryRun) await options.repository.recordRun({ runId, startedAt, finishedAt: new Date(), status: "failed", detail: message(error) });
     throw error;
   }

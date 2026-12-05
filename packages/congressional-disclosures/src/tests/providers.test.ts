@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { MistralOcrClient } from "../providers/mistralOcr";
 import { OpenAiCompatibleCompletionClient } from "../providers/openaiCompatible";
-import { LocalCache } from "../runtime/cache";
+import { LocalCache, requestHash } from "../runtime/cache";
 
 const PNG_HEADER = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
 
@@ -159,7 +159,7 @@ describe("provider HTTP retry behavior", () => {
     }
   });
 
-  test("MistralOcrClient validates pagesOf(payload) before writing to cache", async () => {
+  test("MistralOcrClient validates pagesOf(payload) and expected page count before caching, and recovers from poisoned cache", async () => {
     const temp = await mkdtemp(join(tmpdir(), "congressional-mistral-poison-"));
     try {
       const cache = new LocalCache(temp);
@@ -168,20 +168,33 @@ describe("provider HTTP retry behavior", () => {
         calls += 1;
         if (calls === 1) return new Response(JSON.stringify({ error: "overloaded" }), { status: 200 });
         if (calls === 2) return new Response(JSON.stringify([{ markdown: "array" }]), { status: 200 });
+        if (calls === 3) return new Response(JSON.stringify({ pages: [] }), { status: 200 });
+        if (calls === 4) {
+          return new Response(JSON.stringify({ pages: [{ markdown: "p1" }, { markdown: "p2" }] }), { status: 200 });
+        }
         return new Response(JSON.stringify({ pages: [{ markdown: "valid markdown" }] }), { status: 200 });
       }) as typeof fetch;
 
       const client = new MistralOcrClient({ apiKey: "test-key", cache, retries: 0 });
       await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/no pages array/);
       await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/non-object/);
+      await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/returned 0 pages/);
+      await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/returned 2 pages/);
 
       const recovered = await client.readImage(PNG_HEADER, "poison-page");
       expect(recovered.markdown).toBe("valid markdown");
-      expect(calls).toBe(3);
+      expect(calls).toBe(5);
 
       const cached = await client.readImage(PNG_HEADER, "poison-page");
       expect(cached.markdown).toBe("valid markdown");
-      expect(calls).toBe(3);
+      expect(calls).toBe(5);
+
+      // Pre-existing poisoned cache entry (e.g., written by an older version) must be treated as a cache miss.
+      const prePoisonKey = `mistral-ocr-${requestHash("mistral-ocr-latest", "pre-poisoned", PNG_HEADER)}`;
+      await cache.writeJson(prePoisonKey, { pages: [] });
+      const healed = await client.readImage(PNG_HEADER, "pre-poisoned");
+      expect(healed.markdown).toBe("valid markdown");
+      expect(calls).toBe(6);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }

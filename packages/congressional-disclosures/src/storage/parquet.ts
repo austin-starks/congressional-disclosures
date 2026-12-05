@@ -91,8 +91,15 @@ export class ManifestParquetPoliticalRepository implements PoliticalRepository {
 
   async replaceFilings(updates: readonly IdentifiedFilingRows[], runId: string): Promise<void> {
     if (updates.length === 0) return;
+    // Deduplicate same-batch updates by (chamber, docId) with last-wins semantics
+    // to match SQLitePoliticalRepository and prevent duplicate primary keys.
+    const dedupedByKey = new Map<string, IdentifiedFilingRows>();
+    for (const update of updates) {
+      dedupedByKey.set(filingKey(update.filing), update);
+    }
+    const dedupedUpdates = [...dedupedByKey.values()];
     const current = await this.readFilingsAndTrades();
-    const replaced = new Set(updates.map((update) => filingKey(update.filing)));
+    const replaced = new Set(dedupedByKey.keys());
     const affectedYears = new Set<number>();
     const touchedFilers = new Set<string>();
     for (const row of current.filings) {
@@ -107,7 +114,7 @@ export class ManifestParquetPoliticalRepository implements PoliticalRepository {
         touchedFilers.add(row.filerKey);
       }
     }
-    for (const update of updates) {
+    for (const update of dedupedUpdates) {
       affectedYears.add(yearOf(update.filing));
       touchedFilers.add(update.filing.filerKey);
       for (const trade of update.trades) {
@@ -119,8 +126,8 @@ export class ManifestParquetPoliticalRepository implements PoliticalRepository {
     for (const row of current.trades) {
       if (touchedFilers.has(row.filerKey)) priorTouchedTradeYears.add(yearOf(row));
     }
-    const filings = [...current.filings.filter((row) => !replaced.has(filingKey(row))), ...updates.map((update) => update.filing)];
-    const trades = [...current.trades.filter((row) => !replaced.has(filingKey(row))), ...updates.flatMap((update) => update.trades)];
+    const filings = [...current.filings.filter((row) => !replaced.has(filingKey(row))), ...dedupedUpdates.map((update) => update.filing)];
+    const trades = [...current.trades.filter((row) => !replaced.has(filingKey(row))), ...dedupedUpdates.flatMap((update) => update.trades)];
     await this.publishDelta(filings, trades, affectedYears, touchedFilers, priorTouchedTradeYears, runId);
   }
 

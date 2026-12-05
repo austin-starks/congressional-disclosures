@@ -74,6 +74,66 @@ function isAmendedStatus(row: Pick<PoliticalTradeRow, "filingStatus">): boolean 
   return Boolean(row.filingStatus && /^amend/i.test(row.filingStatus));
 }
 
+function isNewStatus(row: Pick<PoliticalTradeRow, "filingStatus">): boolean {
+  return Boolean(row.filingStatus && /^new$/i.test(row.filingStatus));
+}
+
+function normalizedAssetBase(description: string | null | undefined): string | null {
+  const clean = normalizedText(description)?.toLowerCase();
+  if (!clean) return null;
+  const stripped = clean.replace(/\s*\([a-z0-9.-]{1,6}\)$/, "").trim();
+  return stripped || clean;
+}
+
+function tickerEditDistanceLeq1(left: string, right: string): boolean {
+  if (left === right) return true;
+  if (Math.max(left.length, right.length) < 3) return false;
+  if (Math.abs(left.length - right.length) > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < left.length && j < right.length) {
+    if (left[i] === right[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    edits += 1;
+    if (edits > 1) return false;
+    if (left.length === right.length) {
+      if (i + 1 < left.length && left[i] === right[j + 1] && left[i + 1] === right[j]) {
+        i += 2;
+        j += 2;
+      } else {
+        i += 1;
+        j += 1;
+      }
+    } else if (left.length > right.length) {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+  if (i < left.length || j < right.length) edits += 1;
+  return edits <= 1;
+}
+
+function isTickerCorrectionEvidence(
+  event: OpenEvent,
+  row: Pick<PoliticalTradeRow, "assetDescription">,
+  roles: EventRoles,
+): boolean {
+  if (event.roles.ticker === null && roles.ticker !== null) return true;
+  const current = event.versions[event.versions.length - 1];
+  const prevAsset = normalizedAssetBase(current?.assetDescription);
+  const nextAsset = normalizedAssetBase(row.assetDescription);
+  if (prevAsset !== null && nextAsset !== null && prevAsset === nextAsset) return true;
+  if (event.roles.ticker !== null && roles.ticker !== null && tickerEditDistanceLeq1(event.roles.ticker, roles.ticker)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * One filer's open events, indexed by the only fields a match can use. A repeat must
  * share a transaction ID or a ticker and date; a correction must share a transaction ID,
@@ -163,19 +223,22 @@ function compareObservations(
   left: PoliticalTradeRow,
   right: PoliticalTradeRow,
   filingByDoc: ReadonlyMap<string, IdentifiedFilingRow>,
+  amendmentDocs: ReadonlySet<string>,
 ): number {
-  const leftAmendedRow = isAmendedStatus(left);
-  const rightAmendedRow = isAmendedStatus(right);
-  const leftHasAmendedDate = Boolean(filingByDoc.get(`${left.chamber}:${left.docId}`)?.amendedReportDate);
-  const rightHasAmendedDate = Boolean(filingByDoc.get(`${right.chamber}:${right.docId}`)?.amendedReportDate);
-  const leftIsAmendment = leftAmendedRow || leftHasAmendedDate;
-  const rightIsAmendment = rightAmendedRow || rightHasAmendedDate;
+  const leftDocKey = `${left.chamber}:${left.docId}`;
+  const rightDocKey = `${right.chamber}:${right.docId}`;
+  const leftDocIsAmendment = amendmentDocs.has(leftDocKey);
+  const rightDocIsAmendment = amendmentDocs.has(rightDocKey);
+  const leftHasAmendedDate = Boolean(filingByDoc.get(leftDocKey)?.amendedReportDate);
+  const rightHasAmendedDate = Boolean(filingByDoc.get(rightDocKey)?.amendedReportDate);
   return left.availableAt.getTime() - right.availableAt.getTime() ||
     left.chamber.localeCompare(right.chamber) ||
-    Number(leftIsAmendment) - Number(rightIsAmendment) ||
+    Number(leftDocIsAmendment) - Number(rightDocIsAmendment) ||
     Number(leftHasAmendedDate) - Number(rightHasAmendedDate) ||
-    Number(leftAmendedRow) - Number(rightAmendedRow) ||
     left.docId.localeCompare(right.docId) ||
+    // Within the same document, process Amended rows before New rows so a New row
+    // cannot steal an original event from an Amended row in the same amendment filing.
+    Number(isAmendedStatus(right)) - Number(isAmendedStatus(left)) ||
     left.rowIndex - right.rowIndex;
 }
 
@@ -194,7 +257,9 @@ interface IndexedDocRow {
 export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[], filings: readonly IdentifiedFilingRow[]): PoliticalTradeEventRow[] {
   const filingByDoc = new Map(filings.map((filing) => [`${filing.chamber}:${filing.docId}`, filing]));
   const filingDocsByFilerDate = new Map<string, Set<string>>();
+  const amendmentDocs = new Set<string>();
   for (const filing of filings) {
+    if (filing.amendedReportDate !== null) amendmentDocs.add(`${filing.chamber}:${filing.docId}`);
     for (const date of new Set([filing.filingDate, filing.reportDate])) {
       if (date === null) continue;
       const key = `${filing.filerKey}|${date}`;
@@ -203,10 +268,13 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
       filingDocsByFilerDate.set(key, docs);
     }
   }
+  for (const trade of trades) {
+    if (isAmendedStatus(trade)) amendmentDocs.add(`${trade.chamber}:${trade.docId}`);
+  }
 
   const orderedTrades = [...trades]
     .filter((trade) => MEMBER_IDENTITY_SOURCES.has(trade.identitySource))
-    .sort((left, right) => compareObservations(left, right, filingByDoc));
+    .sort((left, right) => compareObservations(left, right, filingByDoc, amendmentDocs));
 
   const docRowsByFilerDoc = new Map<string, IndexedDocRow[]>();
   const docTickersByFilerDoc = new Map<string, Set<string>>();
@@ -308,6 +376,15 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
       return normalizedText(current?.comment) === later.comment;
     };
 
+    const isExactRepeatOfAnyOpenEvent = (later: IndexedDocRow): boolean => {
+      const laterSameId = later.row.sourceTransactionId === null ? undefined : index.bySourceId.get(later.row.sourceTransactionId);
+      const laterTickerDate = tickerDateKey(later.roles);
+      const laterSameTickerDate = laterTickerDate === null ? undefined : index.byTickerDate.get(laterTickerDate);
+      return inCreationOrder(laterSameId, laterSameTickerDate).some(
+        (event) => !event.currentDocIds.has(row.docId) && isExactRepeatForCandidate(event, later)
+      );
+    };
+
     const excludeSpokenFor = (candidates: readonly OpenEvent[]): OpenEvent[] => {
       if (remainingDocRows.length === 0 || candidates.length === 0) return [...candidates];
       return candidates.filter((candidate) => {
@@ -321,7 +398,7 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
     const pickCandidate = (
       candidates: readonly OpenEvent[],
       allowMultiConsume: boolean,
-      matchesPool: (later: IndexedDocRow) => boolean,
+      matchesCandidate: (candidate: OpenEvent, later: IndexedDocRow) => boolean,
     ): OpenEvent | undefined => {
       let narrowed: readonly OpenEvent[] = excludeSpokenFor(candidates);
       if (narrowed.length === 0) return undefined;
@@ -346,9 +423,12 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
       if (allowMultiConsume) {
         // When a formal amendment filing contains at least as many matching amending rows
         // as remaining prior events from the amended filing, consume them deterministically
-        // 1-to-1 in creation order via `currentDocIds`.
+        // 1-to-1 in creation order via `currentDocIds`. Exclude any later row that is an
+        // exact repeat of an open event of this filer or does not match the same conflict
+        // predicate against at least one narrowed candidate.
         const remainingAmendingRows = remainingDocRows.filter(
-          (later) => matchesPool(later) && !narrowed.some((candidate) => isExactRepeatForCandidate(candidate, later))
+          (later) => !isExactRepeatOfAnyOpenEvent(later) &&
+            narrowed.some((candidate) => matchesCandidate(candidate, later))
         );
         if (1 + remainingAmendingRows.length >= narrowed.length) return narrowed[0];
       }
@@ -377,8 +457,13 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
             return pickCandidate(
               exactCommentMatches,
               true,
-              (later) => later.roles.ticker === roles.ticker && later.roles.transactionDate === roles.transactionDate &&
-                conflictingRoles(later.roles, roles).length === 0,
+              (candidate, later) => {
+                if (later.roles.ticker !== candidate.roles.ticker || later.roles.transactionDate === null ||
+                  candidate.roles.transactionDate !== later.roles.transactionDate) return false;
+                if (conflictingRoles(candidate.roles, later.roles).length !== 0) return false;
+                const current = candidate.versions[candidate.versions.length - 1];
+                return normalizedText(current?.comment) !== later.comment;
+              },
             );
           }
           const oneConflictMatches = excludeSpokenFor(amendedCandidates.filter(
@@ -388,35 +473,41 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
             return pickCandidate(
               oneConflictMatches,
               true,
-              (later) => later.roles.ticker === roles.ticker,
+              (candidate, later) => candidate.roles.ticker === later.roles.ticker &&
+                isSingleLogicalConflict(conflictingRoles(candidate.roles, later.roles)),
             );
           }
         }
 
         // Formal amendments that fix a ticker (e.g., APPL -> AAPL) have no exact-ticker
         // match; fall back to same-member amended-filing candidates matching date, amount,
-        // and action with only ticker differing.
-        if (roles.transactionDate !== null && roles.action !== null && roles.amount !== null) {
-          const crossTickerRaw = inCreationOrder(
+        // and action with only ticker differing, never stealing a relisted ticker or
+        // firing on rows explicitly marked New, and requiring positive correction evidence.
+        if (!isNewStatus(row) && roles.transactionDate !== null && roles.action !== null && roles.amount !== null) {
+          const crossTickerMatches = inCreationOrder(
             ...[...amendedDocs].map((docId) => index.byDocId.get(docId))
           ).filter((event) => {
             if (!isCandidate(event) || !amendsEvent(event) || event.roles.ticker === roles.ticker) return false;
+            if (event.roles.ticker !== null && currentDocTickers?.has(event.roles.ticker)) return false;
             if (event.roles.transactionDate !== roles.transactionDate) return false;
             if (event.roles.action !== roles.action || event.roles.amount !== roles.amount) return false;
             const conflicts = conflictingRoles(event.roles, roles);
-            return conflicts.length === 0 || (conflicts.length === 1 && conflicts[0] === "ticker");
+            if (!(conflicts.length === 0 || (conflicts.length === 1 && conflicts[0] === "ticker"))) return false;
+            return isTickerCorrectionEvidence(event, row, roles);
           });
-          const notRelisted = currentDocTickers
-            ? crossTickerRaw.filter((event) => event.roles.ticker === null || !currentDocTickers.has(event.roles.ticker))
-            : crossTickerRaw;
-          const crossTickerMatches = notRelisted.length > 0 ? notRelisted : crossTickerRaw;
           if (crossTickerMatches.length > 0) {
             return pickCandidate(
               crossTickerMatches,
               true,
-              (later) => later.roles.transactionDate === roles.transactionDate &&
-                later.roles.action === roles.action &&
-                later.roles.amount === roles.amount,
+              (candidate, later) => {
+                if (isNewStatus(later.row) || candidate.roles.ticker === later.roles.ticker) return false;
+                if (later.roles.transactionDate !== candidate.roles.transactionDate ||
+                  later.roles.action !== candidate.roles.action ||
+                  later.roles.amount !== candidate.roles.amount) return false;
+                const conflicts = conflictingRoles(candidate.roles, later.roles);
+                return (conflicts.length === 0 || (conflicts.length === 1 && conflicts[0] === "ticker")) &&
+                  isTickerCorrectionEvidence(candidate, later.row, later.roles);
+              },
             );
           }
         }
@@ -434,7 +525,13 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
           return pickCandidate(
             exactCommentMatches,
             false,
-            (later) => later.roles.ticker === roles.ticker && later.roles.transactionDate === roles.transactionDate,
+            (candidate, later) => {
+              if (later.roles.ticker !== candidate.roles.ticker || later.roles.transactionDate === null ||
+                candidate.roles.transactionDate !== later.roles.transactionDate) return false;
+              if (conflictingRoles(candidate.roles, later.roles).length !== 0) return false;
+              const current = candidate.versions[candidate.versions.length - 1];
+              return normalizedText(current?.comment) !== later.comment;
+            },
           );
         }
         if (roles.ticker !== null) {
@@ -446,15 +543,32 @@ export function buildPoliticalTradeEvents(trades: readonly IdentifiedTradeRow[],
             const reportDateDocs = filing?.reportDate
               ? filingDocsByFilerDate.get(`${key}|${filing.reportDate}`)
               : undefined;
-            const sameReport = reportDateDocs
-              ? unnumberedMatches.filter((event) => [...event.allDocIds].some((docId) => reportDateDocs.has(docId)))
+            const priorReportDateDocs = reportDateDocs
+              ? new Set([...reportDateDocs].filter((docId) => docId !== row.docId))
+              : undefined;
+            const hasPriorReportForDate = Boolean(priorReportDateDocs && priorReportDateDocs.size > 0);
+            const sameReport = hasPriorReportForDate
+              ? unnumberedMatches.filter((event) => [...event.allDocIds].some((docId) => priorReportDateDocs!.has(docId)))
               : [];
-            const scoped = sameReport.length > 0 ? sameReport : unnumberedMatches;
-            return pickCandidate(
-              scoped,
-              sameReport.length > 0,
-              (later) => later.roles.ticker === roles.ticker,
-            );
+            // When the original report for this reportDate is in the lake, never fall
+            // back across unrelated historical reports. Outside sameReport, never allow
+            // transactionDate to be the sole differing role (prevents cross-year matches).
+            const scoped = hasPriorReportForDate
+              ? sameReport
+              : unnumberedMatches.filter((event) => {
+                const conflicts = conflictingRoles(event.roles, roles);
+                return !conflicts.includes("transactionDate") &&
+                  roles.transactionDate !== null &&
+                  event.roles.transactionDate === roles.transactionDate;
+              });
+            if (scoped.length > 0) {
+              return pickCandidate(
+                scoped,
+                sameReport.length > 0,
+                (candidate, later) => candidate.roles.ticker === later.roles.ticker &&
+                  isUnnumberedAmendableConflict(conflictingRoles(candidate.roles, later.roles)),
+              );
+            }
           }
         }
       }

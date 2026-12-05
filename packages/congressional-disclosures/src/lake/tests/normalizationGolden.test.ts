@@ -793,4 +793,303 @@ describe("lake normalization golden cases", () => {
       { version: 3, amountLow: 500_001, sourceDocId: "20018539", sourceRowIndex: 1, supersededAt: null },
     ]);
   });
+
+  test("unnumbered Senate amendment never falsely supersedes an unrelated cross-year trade on transactionDate", () => {
+    const old2022Report = {
+      ...initialReport,
+      reportId: "20220000-0000-4000-8000-000000000001",
+      submittedDate: "03/10/2022",
+      reportTitle: "Periodic Transaction Report for 03/10/2022",
+      processedAt: new Date("2024-07-01T00:00:00.000Z"),
+    };
+    const old2022Trade = {
+      ...initialTransaction,
+      ticker: "AAPL",
+      assetName: "Apple Inc.",
+      assetType: "Stock",
+      transactionDate: "03/01/2022",
+      transactionType: "Purchase",
+      amount: "$15,001 - $50,000",
+      owner: "Self",
+      comment: null,
+    };
+    const unnumbered2024Report = {
+      ...amendedReport,
+      reportId: "20240000-0000-4000-8000-000000000002",
+      submittedDate: "06/12/2024",
+      reportTitle: "Periodic Transaction Report for 06/10/2024 (Amendment)",
+    };
+    const new2024Trade = {
+      ...old2022Trade,
+      transactionDate: "06/05/2024",
+    };
+
+    // Subcase 1: 2024 original report is NOT in the lake (only 2022 original + 2024 unnumbered amendment).
+    const old2022 = senateElectronicFilingRows(old2022Report, [old2022Trade]);
+    const unnumbered2024 = senateElectronicFilingRows(unnumbered2024Report, [new2024Trade]);
+    const withoutOrigLake = identifiedLake(
+      [old2022.filing, unnumbered2024.filing],
+      [...old2022.trades, ...unnumbered2024.trades],
+    );
+    const withoutOrigEvents = buildPoliticalTradeEvents(withoutOrigLake.trades, withoutOrigLake.filings);
+    expect(withoutOrigEvents.filter((event) => event.supersededAt === null)).toHaveLength(2);
+    expect(withoutOrigEvents.map((event) => event.transactionDate)).toEqual(["2022-03-01", "2024-06-05"]);
+
+    // Subcase 2: 2024 original report IS in the lake (with a different ticker MSFT), so sameReport is empty for AAPL.
+    const orig2024 = senateElectronicFilingRows(initialReport, [{
+      ...old2022Trade,
+      ticker: "MSFT",
+      assetName: "Microsoft Corp.",
+      transactionDate: "06/05/2024",
+    }]);
+    const withOrigLake = identifiedLake(
+      [old2022.filing, orig2024.filing, unnumbered2024.filing],
+      [...old2022.trades, ...orig2024.trades, ...unnumbered2024.trades],
+    );
+    const withOrigEvents = buildPoliticalTradeEvents(withOrigLake.trades, withOrigLake.filings);
+    expect(withOrigEvents.filter((event) => event.supersededAt === null)).toHaveLength(3);
+    expect(withOrigEvents.find((event) => event.transactionDate === "2022-03-01")?.supersededAt).toBeNull();
+  });
+
+  test("allowMultiConsume ignores unrelated exact repeats later in the same amendment filing", () => {
+    const original = filingRowsFixture({
+      filing: {
+        docId: "20030001",
+        filingDate: "2024-06-10",
+        availableAt: new Date("2024-06-11T03:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-05",
+          amountBracket: "$15,001 - $50,000",
+          amountLow: 15_001,
+          amountHigh: 50_000,
+          comment: "lot A",
+        },
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-05",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+          comment: "lot B",
+        },
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-06",
+          amountBracket: "$1,001 - $15,000",
+          amountLow: 1_001,
+          amountHigh: 15_000,
+          comment: "unrelated lot C",
+        },
+      ],
+    });
+    // Row 0 is ambiguous between lot A and lot B; Row 1 is an unchanged repeat of lot C.
+    const amendment = filingRowsFixture({
+      filing: {
+        docId: "20030002",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        amendedReportDate: "2024-06-10",
+      },
+      trades: [
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-05",
+          amountBracket: "$100,001 - $250,000",
+          amountLow: 100_001,
+          amountHigh: 250_000,
+          comment: "new amount",
+          filingStatus: "Amended",
+        },
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-06",
+          amountBracket: "$1,001 - $15,000",
+          amountLow: 1_001,
+          amountHigh: 15_000,
+          comment: "unrelated lot C",
+          filingStatus: "New",
+        },
+      ],
+    });
+
+    const lake = identifiedLake([original.filing, amendment.filing], [...original.trades, ...amendment.trades]);
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+    // Neither lot A nor lot B should be falsely superseded by the ambiguous row; lot C deduplicates cleanly.
+    expect(events.filter((event) => event.eventId === "house:20030001:0" && event.supersededAt === null)).toHaveLength(1);
+    expect(events.filter((event) => event.eventId === "house:20030001:1" && event.supersededAt === null)).toHaveLength(1);
+    expect(events.filter((event) => event.eventId === "house:20030001:2" && event.supersededAt === null)).toHaveLength(1);
+    expect(events.filter((event) => event.supersededAt === null)).toHaveLength(4);
+  });
+
+  test("cross-ticker fallback never wipes unrelated trades on delta-only New amendments or steals relisted tickers", () => {
+    const original = filingRowsFixture({
+      filing: {
+        docId: "20040001",
+        filingDate: "2024-06-10",
+        availableAt: new Date("2024-06-11T03:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [{
+        printedTicker: "MSFT",
+        assetDescription: "Microsoft Corp.",
+        transactionDate: "2024-06-05",
+        action: "purchase",
+        owner: "spouse",
+        amountBracket: "$50,001 - $100,000",
+        amountLow: 50_001,
+        amountHigh: 100_000,
+        comment: "initial msft comment",
+      }],
+    });
+
+    // Case 1: Delta-only amendment adds a New NVDA trade on the exact same date/amount/action.
+    const deltaNew = filingRowsFixture({
+      filing: {
+        docId: "20040002",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        amendedReportDate: "2024-06-10",
+      },
+      trades: [{
+        printedTicker: "NVDA",
+        assetDescription: "NVIDIA Corp.",
+        transactionDate: "2024-06-05",
+        action: "purchase",
+        owner: "spouse",
+        amountBracket: "$50,001 - $100,000",
+        amountLow: 50_001,
+        amountHigh: 100_000,
+        filingStatus: "New",
+      }],
+    });
+    const deltaLake = identifiedLake([original.filing, deltaNew.filing], [...original.trades, ...deltaNew.trades]);
+    const deltaEvents = buildPoliticalTradeEvents(deltaLake.trades, deltaLake.filings);
+    expect(deltaEvents.filter((event) => event.supersededAt === null).map((event) => event.ticker).sort()).toEqual([
+      "MSFT",
+      "NVDA",
+    ]);
+
+    // Case 2: Amendment lists an unrelated Amended NVDA row AND relists MSFT with an edited comment.
+    // MSFT is in currentDocTickers so NVDA must never steal MSFT even when NVDA comes first.
+    const relistedWithEdit = filingRowsFixture({
+      filing: {
+        docId: "20040003",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        amendedReportDate: "2024-06-10",
+      },
+      trades: [
+        {
+          printedTicker: "NVDA",
+          assetDescription: "NVIDIA Corp.",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+          filingStatus: "Amended",
+        },
+        {
+          printedTicker: "MSFT",
+          assetDescription: "Microsoft Corp.",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$50,001 - $100,000",
+          amountLow: 50_001,
+          amountHigh: 100_000,
+          comment: "edited msft comment",
+          filingStatus: "Amended",
+        },
+      ],
+    });
+    const relistedLake = identifiedLake(
+      [original.filing, relistedWithEdit.filing],
+      [...original.trades, ...relistedWithEdit.trades],
+    );
+    const relistedEvents = buildPoliticalTradeEvents(relistedLake.trades, relistedLake.filings);
+    const relistedActive = relistedEvents.filter((event) => event.supersededAt === null);
+    expect(relistedActive.map((event) => event.ticker).sort()).toEqual(["MSFT", "NVDA"]);
+    expect(relistedActive.find((event) => event.ticker === "MSFT")).toMatchObject({
+      eventId: "house:20040001:0",
+      version: 2,
+      comment: "edited msft comment",
+    });
+  });
+
+  test("within a formal amendment doc, Amended rows run before New rows so New cannot steal the original event", () => {
+    const original = filingRowsFixture({
+      filing: {
+        docId: "20050001",
+        filingDate: "2024-06-10",
+        availableAt: new Date("2024-06-11T03:59:59.999Z"),
+        amendedReportDate: null,
+      },
+      trades: [{
+        printedTicker: "NVDA",
+        transactionDate: "2024-06-05",
+        action: "purchase",
+        owner: "spouse",
+        amountBracket: "$50,001 - $100,000",
+        amountLow: 50_001,
+        amountHigh: 100_000,
+      }],
+    });
+    const amendment = filingRowsFixture({
+      filing: {
+        docId: "20050002",
+        filingDate: "2024-06-15",
+        availableAt: new Date("2024-06-16T03:59:59.999Z"),
+        amendedReportDate: "2024-06-10",
+      },
+      trades: [
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$15,001 - $50,000",
+          amountLow: 15_001,
+          amountHigh: 50_000,
+          comment: "newly disclosed lot",
+          filingStatus: "New",
+        },
+        {
+          printedTicker: "NVDA",
+          transactionDate: "2024-06-05",
+          action: "purchase",
+          owner: "spouse",
+          amountBracket: "$100,001 - $250,000",
+          amountLow: 100_001,
+          amountHigh: 250_000,
+          comment: "corrected original lot",
+          filingStatus: "Amended",
+        },
+      ],
+    });
+
+    const lake = identifiedLake([original.filing, amendment.filing], [...original.trades, ...amendment.trades]);
+    const events = buildPoliticalTradeEvents(lake.trades, lake.filings);
+    const origVersions = events.filter((event) => event.eventId === "house:20050001:0");
+    expect(origVersions).toHaveLength(2);
+    expect(origVersions[1]).toMatchObject({
+      version: 2,
+      amountLow: 100_001,
+      amountHigh: 250_000,
+      comment: "corrected original lot",
+      supersededAt: null,
+    });
+    const active = events.filter((event) => event.supersededAt === null);
+    expect(active).toHaveLength(2);
+    expect(active.find((event) => event.comment === "newly disclosed lot")).toMatchObject({
+      version: 1,
+      amountLow: 15_001,
+      amountHigh: 50_000,
+    });
+  });
 });

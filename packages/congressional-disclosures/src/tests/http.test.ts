@@ -145,15 +145,13 @@ describe("official-source HTTP client", () => {
     globalThis.fetch = jest.fn(async () => {
       calls += 1;
       if (calls === 1) {
-        return {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          headers: new Headers(),
-          arrayBuffer: async () => {
-            throw new Error("ECONNRESET mid-body");
+        const failingStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+            controller.error(new Error("ECONNRESET mid-body"));
           },
-        } as unknown as Response;
+        });
+        return new Response(failingStream, { status: 200 });
       }
       return new Response("recovered-payload", { status: 200 });
     }) as typeof fetch;

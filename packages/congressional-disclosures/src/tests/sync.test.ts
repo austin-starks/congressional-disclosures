@@ -511,4 +511,39 @@ describe("syncPoliticalDisclosures", () => {
       now: NOW,
     })).rejects.toThrow(/commitBatchSize must be a positive integer/);
   });
+
+  test("aborts cleanly when batch replaceFilings fails instead of swallowing the commit error inside per-filing catch", async () => {
+    const repository = new SQLitePoliticalRepository(dbPath("commit-fail"));
+    const replaceSpy = jest.spyOn(repository, "replaceFilings").mockRejectedValue(new Error("storage disk full"));
+    const reports: SenateSearchRow[] = Array.from({ length: 3 }, (_, index) => ({
+      ...SENATE_ROW,
+      reportPath: `/search/view/ptr/7b2f0c3a-1d4e-4f5a-9b8c-7a6d5e4f3c2${index}/`,
+      submittedDate: `06/1${index + 1}/2024`,
+    }));
+    try {
+      await expect(syncPoliticalDisclosures({
+        resolver: testResolver(),
+        repository,
+        cache: new LocalCache(cachePath("commit-fail")),
+        sinceYear: 2024,
+        chamber: "senate",
+        commitBatchSize: 2,
+        acceptSenateTerms: true,
+        now: NOW,
+        sources: {
+          senate: {
+            search: async () => reports,
+            fetchReportHtml: async () => SENATE_HTML,
+            fetchMedia: async () => { throw new Error("unexpected media fetch"); },
+          },
+        },
+      })).rejects.toThrow(/storage disk full/);
+      // Aborted on first batch flush (2 filings) without continuing to the 3rd filing
+      // and without double-flushing the already-failed batch in the outer catch.
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      replaceSpy.mockRestore();
+      await repository.close();
+    }
+  });
 });

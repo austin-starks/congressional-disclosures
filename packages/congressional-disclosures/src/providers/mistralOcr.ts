@@ -38,6 +38,14 @@ function pagesOf(payload: Record<string, unknown>): OcrPageResult[] {
   });
 }
 
+function validPages(payload: Record<string, unknown>, label: string, expectedPages?: number): OcrPageResult[] {
+  const pages = pagesOf(payload);
+  if (expectedPages !== undefined && pages.length !== expectedPages) {
+    throw new Error(`Mistral OCR returned ${pages.length} pages for ${label}`);
+  }
+  return pages;
+}
+
 export class MistralOcrClient implements OcrClient {
   private readonly endpoint: string;
   private readonly model: string;
@@ -46,11 +54,22 @@ export class MistralOcrClient implements OcrClient {
     this.model = config.model ?? "mistral-ocr-latest";
   }
 
-  private async request(document: Record<string, unknown>, cacheBytes: Buffer, label: string): Promise<OcrPageResult[]> {
+  private async request(
+    document: Record<string, unknown>,
+    cacheBytes: Buffer,
+    label: string,
+    expectedPages?: number,
+  ): Promise<OcrPageResult[]> {
     const retries = assertValidRetries(this.config.retries ?? 3, "Mistral OCR");
     const key = `mistral-ocr-${requestHash(this.model, label, cacheBytes)}`;
     const cached = await this.config.cache?.readJson(key);
-    if (cached && !Array.isArray(cached)) return pagesOf(cached);
+    if (cached && !Array.isArray(cached)) {
+      try {
+        return validPages(cached, label, expectedPages);
+      } catch {
+        // Ignore pre-existing malformed or page-count-mismatched cache entries and re-fetch.
+      }
+    }
     const retryDelayMs = this.config.retryDelayMs ?? 500;
     const timeoutMs = this.config.timeoutMs ?? 180_000;
     let text = "";
@@ -92,14 +111,19 @@ export class MistralOcrClient implements OcrClient {
       throw new Error("Mistral OCR returned a non-object response");
     }
     const payload = parsed as Record<string, unknown>;
-    const pages = pagesOf(payload);
+    const pages = validPages(payload, label, expectedPages);
     await this.config.cache?.writeJson(key, payload);
     return pages;
   }
 
   async readImage(image: Buffer, label: string): Promise<OcrPageResult> {
-    const pages = await this.request({ type: "image_url", image_url: `data:${imageContentType(image)};base64,${image.toString("base64")}` }, image, label);
-    if (pages.length !== 1 || !pages[0]) throw new Error(`Mistral OCR returned ${pages.length} pages for ${label}`);
+    const pages = await this.request(
+      { type: "image_url", image_url: `data:${imageContentType(image)};base64,${image.toString("base64")}` },
+      image,
+      label,
+      1,
+    );
+    if (!pages[0]) throw new Error(`Mistral OCR returned ${pages.length} pages for ${label}`);
     return pages[0];
   }
 
