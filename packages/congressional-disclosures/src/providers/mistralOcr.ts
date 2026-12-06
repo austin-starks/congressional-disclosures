@@ -1,6 +1,6 @@
 import { LocalCache, requestHash } from "../runtime/cache";
 import { assertValidRetries } from "../sources/http";
-import { hasPayloadError, postJsonWithRetry } from "./postJson";
+import { assertValidTimeoutMs, hasPayloadError, postJsonWithRetry } from "./postJson";
 
 export interface OcrPageResult {
   markdown: string;
@@ -62,6 +62,7 @@ export class MistralOcrClient implements OcrClient {
     expectedPages?: number,
   ): Promise<OcrPageResult[]> {
     const retries = assertValidRetries(this.config.retries ?? 3, "Mistral OCR");
+    const timeoutMs = assertValidTimeoutMs(this.config.timeoutMs ?? 180_000, "Mistral OCR");
     const key = `mistral-ocr-${requestHash(this.model, label, cacheBytes)}`;
     const cached = await this.config.cache?.readJson(key);
     if (cached && !Array.isArray(cached) && !hasPayloadError(cached)) {
@@ -76,7 +77,7 @@ export class MistralOcrClient implements OcrClient {
       label: "Mistral OCR",
       retries,
       retryDelayMs: this.config.retryDelayMs ?? 500,
-      timeoutMs: this.config.timeoutMs ?? 180_000,
+      timeoutMs,
       headers: {
         Authorization: `Bearer ${this.config.apiKey}`,
         "Content-Type": "application/json",

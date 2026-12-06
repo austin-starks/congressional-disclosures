@@ -11,10 +11,14 @@ export interface PostJsonOptions {
 }
 
 const PERMANENT_ERROR_CODE_RE =
-  /\b(?:invalid_request(?:_error)?|invalid_api_key|authentication(?:_error)?|unauthorized|forbidden|permission(?:_error)?|not_found(?:_error)?|bad_request|billing|insufficient_quota|context_length_exceeded|content_policy(?:_violation)?|model_not_found)\b/i;
+  /\b(?:invalid request|invalid api key|authentication|unauthorized|forbidden|permission|not found|bad request|billing|insufficient quota|context length exceeded|content policy|model not found)\b/i;
 
 const RETRYABLE_ERROR_TEXT_RE =
-  /\b(?:rate[_ -]?limit(?:ed|_exceeded)?|too many requests|overloaded|temporarily unavailable|service unavailable|bad gateway|gateway timeout|upstream|timeout|timed out|internal[_ -]?server|server[_ -]?error|try again|capacity)\b/i;
+  /\b(?:rate limit(?:ed| exceeded| error)?|too many requests|overloaded|temporarily unavailable|service unavailable|bad gateway|gateway timeout|request timeout|upstream|timeout|timed out|internal server|server error|try again|capacity)\b/i;
+
+function normalizeErrorText(text: string): string {
+  return text.replace(/[_-]+/g, " ");
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -45,6 +49,13 @@ function statusFromErrorObject(errorObject: Record<string, unknown>): number | n
   return null;
 }
 
+export function assertValidTimeoutMs(timeoutMs: number, label: string): number {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`${label} timeoutMs must be a positive finite number`);
+  }
+  return timeoutMs;
+}
+
 export function hasPayloadError(payload: Record<string, unknown>): boolean {
   return payload.error !== undefined && payload.error !== null && payload.error !== false;
 }
@@ -57,17 +68,18 @@ export function classifyPayloadError(errorValue: unknown): { retryable: boolean;
   if (typeof errorValue === "string") {
     const status = numericStatusOf(errorValue);
     if (status !== null) return { retryable: isRetryableHttpStatus(status), status };
-    if (PERMANENT_ERROR_CODE_RE.test(errorValue)) return { retryable: false, status: null };
-    return { retryable: RETRYABLE_ERROR_TEXT_RE.test(errorValue), status: null };
+    const normalized = normalizeErrorText(errorValue);
+    if (PERMANENT_ERROR_CODE_RE.test(normalized)) return { retryable: false, status: null };
+    return { retryable: RETRYABLE_ERROR_TEXT_RE.test(normalized), status: null };
   }
   if (isRecord(errorValue)) {
     const status = statusFromErrorObject(errorValue);
     if (status !== null) {
       return { retryable: isRetryableHttpStatus(status), status };
     }
-    const codeText = typeof errorValue.code === "string" ? errorValue.code : "";
-    const typeText = typeof errorValue.type === "string" ? errorValue.type : "";
-    const messageText = typeof errorValue.message === "string" ? errorValue.message : "";
+    const codeText = typeof errorValue.code === "string" ? normalizeErrorText(errorValue.code) : "";
+    const typeText = typeof errorValue.type === "string" ? normalizeErrorText(errorValue.type) : "";
+    const messageText = typeof errorValue.message === "string" ? normalizeErrorText(errorValue.message) : "";
     if (PERMANENT_ERROR_CODE_RE.test(codeText) || PERMANENT_ERROR_CODE_RE.test(typeText)) {
       return { retryable: false, status: null };
     }
@@ -86,15 +98,17 @@ function sleep(ms: number): Promise<void> {
 
 export async function postJsonWithRetry(options: PostJsonOptions): Promise<Record<string, unknown>> {
   const retries = assertValidRetries(options.retries, options.label);
+  const timeoutMs = assertValidTimeoutMs(options.timeoutMs, options.label);
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const signal = AbortSignal.timeout(timeoutMs);
     let response: Response;
     let text = "";
     try {
       response = await fetch(options.endpoint, {
         method: "POST",
-        signal: AbortSignal.timeout(options.timeoutMs),
+        signal,
         headers: options.headers,
         body: options.body,
       });
@@ -141,9 +155,7 @@ export async function postJsonWithRetry(options: PostJsonOptions): Promise<Recor
       const payloadError = new Error(`${options.label} returned an error payload: ${detail.slice(0, 500)}`);
       const classification = classifyPayloadError(parsed.error);
       if (!classification.retryable) throw payloadError;
-      const retryAfterMs = classification.status === 429 || classification.status === 503
-        ? parseRetryAfterMs(response.headers.get("retry-after"))
-        : null;
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
       lastError = payloadError;
       if (attempt < retries) {
         await sleep(computeRetryDelayMs(options.retryDelayMs, attempt, retryAfterMs));

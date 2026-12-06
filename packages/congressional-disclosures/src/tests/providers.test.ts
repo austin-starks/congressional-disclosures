@@ -367,8 +367,158 @@ describe("provider HTTP retry behavior", () => {
       });
       expect(sentBodies).toHaveLength(3);
       expect(sentBodies[2]).not.toHaveProperty("max_completion_tokens");
+
+      // Legacy max_tokens is stripped when maxCompletionTokens is provided without mutating input.
+      const legacyBody: Record<string, unknown> = {
+        model: "test-model",
+        max_tokens: 1024,
+        messages: [{ role: "user", content: "legacy" }],
+      };
+      await client.complete({
+        model: "test-model",
+        body: legacyBody,
+        maxCompletionTokens: 2048,
+      });
+      expect(legacyBody).toHaveProperty("max_tokens", 1024);
+      expect(legacyBody).not.toHaveProperty("max_completion_tokens");
+      expect(sentBodies[3]).toEqual({
+        model: "test-model",
+        messages: [{ role: "user", content: "legacy" }],
+        max_completion_tokens: 2048,
+      });
+      expect(sentBodies[3]).not.toHaveProperty("max_tokens");
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
+  });
+
+  test("classifyPayloadError and providers handle snake_case retryable and permanent error codes", async () => {
+    const retryableCodes = [
+      "internal_server_error",
+      "rate_limit_error",
+      "rate_limit_exceeded",
+      "overloaded_error",
+      "service_unavailable",
+      "bad_gateway",
+      "gateway_timeout",
+      "request_timeout",
+      "too_many_requests",
+      "upstream_error",
+    ];
+
+    for (const code of retryableCodes) {
+      let calls = 0;
+      globalThis.fetch = jest.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: { code, message: "transient failure" } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "{}" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }), { status: 200 });
+      }) as typeof fetch;
+
+      const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 2, retryDelayMs: 1 });
+      const result = await client.complete({ model: "test-model", body: { messages: [] } });
+      expect(result.usage.totalTokens).toBe(2);
+      expect(calls).toBe(2);
+    }
+
+    const permanentSnakeCasePayloads: readonly Record<string, unknown>[] = [
+      { error: { code: "bad_request_error", message: "The timeout parameter must be positive" } },
+      { error: { code: "permission_denied", message: "Upstream key rejected" } },
+      { error: { type: "authentication_error", message: "Try again with valid token" } },
+    ];
+
+    for (const payload of permanentSnakeCasePayloads) {
+      const mockFetch = jest.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+      globalThis.fetch = mockFetch as typeof fetch;
+      const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 3, retryDelayMs: 1 });
+      await expect(client.complete({ model: "test-model", body: { messages: [] } }))
+        .rejects.toThrow(/error payload/);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test("HTTP 200 retryable payload errors honor Retry-After for 529 and non-numeric codes", async () => {
+    const retryablePayloads: readonly Record<string, unknown>[] = [
+      { error: { code: 529, message: "Overloaded" } },
+      { error: { code: "rate_limit_exceeded", message: "Too many requests" } },
+    ];
+
+    for (const errorPayload of retryablePayloads) {
+      let calls = 0;
+      globalThis.fetch = jest.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify(errorPayload), {
+            status: 200,
+            headers: { "retry-after": "0" },
+          });
+        }
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "{}" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }), { status: 200 });
+      }) as typeof fetch;
+
+      // Large retryDelayMs would stall for ~10s if Retry-After: 0 were ignored.
+      const started = Date.now();
+      const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 2, retryDelayMs: 10_000 });
+      const result = await client.complete({ model: "test-model", body: { messages: [] } });
+      expect(result.usage.totalTokens).toBe(2);
+      expect(calls).toBe(2);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    }
+  });
+
+  test("OpenAiCompatibleCompletionClient rejects invalid maxCompletionTokens before cache or HTTP", async () => {
+    const mockFetch = jest.fn(async () => { throw new Error("unexpected fetch"); });
+    globalThis.fetch = mockFetch as typeof fetch;
+    const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 3, retryDelayMs: 1 });
+
+    for (const badCap of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(client.complete({
+        model: "test-model",
+        body: { messages: [] },
+        maxCompletionTokens: badCap,
+      })).rejects.toThrow(/maxCompletionTokens must be a positive integer/);
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test("provider clients reject invalid timeoutMs immediately without retrying or issuing requests", async () => {
+    const mockFetch = jest.fn(async () => { throw new Error("unexpected fetch"); });
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    for (const badTimeout of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const openai = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 3, retryDelayMs: 10_000 });
+      await expect(openai.complete({
+        model: "test-model",
+        body: { messages: [] },
+        timeoutMs: badTimeout,
+      })).rejects.toThrow(/timeoutMs must be a positive finite number/);
+
+      const mistral = new MistralOcrClient({
+        apiKey: "test-key",
+        retries: 3,
+        retryDelayMs: 10_000,
+        timeoutMs: badTimeout,
+      });
+      await expect(mistral.readImage(PNG_HEADER, "bad-timeout"))
+        .rejects.toThrow(/timeoutMs must be a positive finite number/);
+    }
+
+    // Out-of-range finite timeoutMs that AbortSignal.timeout rejects must also fail immediately without retrying.
+    const started = Date.now();
+    const openai = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 3, retryDelayMs: 10_000 });
+    await expect(openai.complete({
+      model: "test-model",
+      body: { messages: [] },
+      timeoutMs: 1e20,
+    })).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });

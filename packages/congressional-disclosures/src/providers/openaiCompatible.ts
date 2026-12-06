@@ -1,7 +1,7 @@
 import type { CompletionClient, CompletionUsage } from "../extraction";
 import { LocalCache, requestHash } from "../runtime/cache";
 import { assertValidRetries } from "../sources/http";
-import { hasPayloadError, postJsonWithRetry } from "./postJson";
+import { assertValidTimeoutMs, hasPayloadError, postJsonWithRetry } from "./postJson";
 
 export interface OpenAiCompatibleConfig {
   apiKey: string;
@@ -29,10 +29,21 @@ export class OpenAiCompatibleCompletionClient implements CompletionClient {
 
   async complete(request: { model: string; body: Record<string, unknown>; idempotencyKey?: string; timeoutMs?: number; maxCompletionTokens?: number }): Promise<{ payload: Record<string, unknown>; usage: CompletionUsage }> {
     const retries = assertValidRetries(this.config.retries ?? 3, "Completion API");
-    const requestBody: Record<string, unknown> =
-      request.maxCompletionTokens !== undefined
-        ? { ...request.body, max_completion_tokens: request.maxCompletionTokens }
-        : request.body;
+    const timeoutMs = assertValidTimeoutMs(request.timeoutMs ?? this.config.timeoutMs ?? 240_000, "Completion API");
+    if (
+      request.maxCompletionTokens !== undefined &&
+      (!Number.isSafeInteger(request.maxCompletionTokens) || request.maxCompletionTokens <= 0)
+    ) {
+      throw new Error("Completion API maxCompletionTokens must be a positive integer");
+    }
+    let requestBody: Record<string, unknown>;
+    if (request.maxCompletionTokens !== undefined) {
+      const { max_tokens: _legacyMaxTokens, ...rest } = request.body;
+      void _legacyMaxTokens;
+      requestBody = { ...rest, max_completion_tokens: request.maxCompletionTokens };
+    } else {
+      requestBody = request.body;
+    }
     const serializedBody = JSON.stringify(requestBody);
     const key = request.idempotencyKey ?? requestHash(this.endpoint, serializedBody);
     const cached = await this.config.cache?.readJson(key);
@@ -44,7 +55,7 @@ export class OpenAiCompatibleCompletionClient implements CompletionClient {
       label: "Completion API",
       retries,
       retryDelayMs: this.config.retryDelayMs ?? 500,
-      timeoutMs: request.timeoutMs ?? this.config.timeoutMs ?? 240_000,
+      timeoutMs,
       headers: {
         Authorization: `Bearer ${this.config.apiKey}`,
         "Content-Type": "application/json",
