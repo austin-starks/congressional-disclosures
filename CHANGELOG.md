@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- `OpenAiCompatibleCompletionClient` and `MistralOcrClient` now parse JSON and inspect HTTP 200 `{ error: ... }` payloads inside the retry loop, retrying truncated/malformed JSON and retryable upstream error codes (408, 429, 5xx) while failing fast on permanent 4xx client errors.
+- `OpenAiCompatibleCompletionClient.complete()` now forwards `maxCompletionTokens` as `max_completion_tokens` in the request body and default cache key without mutating the caller's body.
+- CLI argument parsing now supports `--flag=value` syntax, rejects unknown commands and unrecognized flags before opening SQLite, and requires target database files to exist before opening `status` or `audit`.
+
+## 2.2.6 - 2026-12-04
+
+- Tightened amendment ordering and consolidation in `events.ts`: same-day `availableAt` ties order non-amendment originals before amendments, formal cross-ticker amendments require positive ticker-correction evidence, unnumbered Senate amendments avoid falling back across unrelated historical reports when the original report is present, and multi-match amendments consume originals deterministically 1-to-1.
+- Included normalized `transaction_description` in PTR row consensus signatures and required a strict unique winning disposition per OCR row in `voteWindow` so split votes fail consensus instead of emitting conflicting rows.
+- Prevented caching HTTP 200 error objects or invalid payloads in `OpenAiCompatibleCompletionClient` and `MistralOcrClient` (including page-count checks before caching and self-healing poisoned cache entries), validated retry budgets across HTTP/provider/dataset clients, capped exponential backoff, and retried mid-body resets in `fetchBuffer`.
+- Scoped `ManifestParquetPoliticalRepository` event rebuilds and republishes to touched filers and dirty event years, deduplicated same-batch `replaceFilings` updates, and batched `syncPoliticalDisclosures` commits (default `commitBatchSize = 50`).
+
 ## 2.2.5 - 2026-12-01
 
 - Downloaded SQLite snapshots refresh existing databases in a single transaction, preserving open readers, committed WAL data in application tables, and the previous snapshot on failure.

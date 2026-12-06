@@ -167,15 +167,17 @@ describe("provider HTTP retry behavior", () => {
       globalThis.fetch = jest.fn(async () => {
         calls += 1;
         if (calls === 1) return new Response(JSON.stringify({ error: "overloaded" }), { status: 200 });
-        if (calls === 2) return new Response(JSON.stringify([{ markdown: "array" }]), { status: 200 });
-        if (calls === 3) return new Response(JSON.stringify({ pages: [] }), { status: 200 });
-        if (calls === 4) {
+        if (calls === 2) return new Response(JSON.stringify({ unexpected: true }), { status: 200 });
+        if (calls === 3) return new Response(JSON.stringify([{ markdown: "array" }]), { status: 200 });
+        if (calls === 4) return new Response(JSON.stringify({ pages: [] }), { status: 200 });
+        if (calls === 5) {
           return new Response(JSON.stringify({ pages: [{ markdown: "p1" }, { markdown: "p2" }] }), { status: 200 });
         }
         return new Response(JSON.stringify({ pages: [{ markdown: "valid markdown" }] }), { status: 200 });
       }) as typeof fetch;
 
       const client = new MistralOcrClient({ apiKey: "test-key", cache, retries: 0 });
+      await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/error payload/);
       await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/no pages array/);
       await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/non-object/);
       await expect(client.readImage(PNG_HEADER, "poison-page")).rejects.toThrow(/returned 0 pages/);
@@ -183,18 +185,18 @@ describe("provider HTTP retry behavior", () => {
 
       const recovered = await client.readImage(PNG_HEADER, "poison-page");
       expect(recovered.markdown).toBe("valid markdown");
-      expect(calls).toBe(5);
+      expect(calls).toBe(6);
 
       const cached = await client.readImage(PNG_HEADER, "poison-page");
       expect(cached.markdown).toBe("valid markdown");
-      expect(calls).toBe(5);
+      expect(calls).toBe(6);
 
       // Pre-existing poisoned cache entry (e.g., written by an older version) must be treated as a cache miss.
       const prePoisonKey = `mistral-ocr-${requestHash("mistral-ocr-latest", "pre-poisoned", PNG_HEADER)}`;
       await cache.writeJson(prePoisonKey, { pages: [] });
       const healed = await client.readImage(PNG_HEADER, "pre-poisoned");
       expect(healed.markdown).toBe("valid markdown");
-      expect(calls).toBe(6);
+      expect(calls).toBe(7);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
@@ -214,5 +216,159 @@ describe("provider HTTP retry behavior", () => {
         .rejects.toThrow(/non-negative integer/);
     }
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test("OpenAiCompatibleCompletionClient retries HTTP 200 truncated/invalid JSON and succeeds on next attempt", async () => {
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls === 1) return new Response('{"choices":[{"message":{"content":"trun', { status: 200 });
+      if (calls === 2) return new Response("<html>502 Bad Gateway</html>", { status: 200 });
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"ok":true}' } }],
+        usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 3, retryDelayMs: 1 });
+    const result = await client.complete({ model: "test-model", body: { messages: [] } });
+    expect(result.usage).toEqual({ promptTokens: 7, completionTokens: 3, totalTokens: 10 });
+    expect(calls).toBe(3);
+  });
+
+  test("MistralOcrClient retries HTTP 200 truncated/invalid JSON and succeeds on next attempt", async () => {
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls === 1) return new Response('{"pages":[{"markdown":"cut', { status: 200 });
+      return new Response(JSON.stringify({ pages: [{ markdown: "complete" }] }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new MistralOcrClient({ apiKey: "test-key", retries: 2, retryDelayMs: 1 });
+    const result = await client.readImage(PNG_HEADER, "truncated-json");
+    expect(result.markdown).toBe("complete");
+    expect(calls).toBe(2);
+  });
+
+  test("OpenAiCompatibleCompletionClient retries HTTP 200 retryable error payloads (429/502/503/529) and succeeds", async () => {
+    const errors = [
+      { error: { code: 429, message: "Rate limit exceeded" } },
+      { error: { code: 502, message: "Provider returned error" } },
+      { error: { code: 529, message: "Overloaded" } },
+    ];
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      const errorBody = errors[calls];
+      calls += 1;
+      if (errorBody) {
+        return new Response(JSON.stringify(errorBody), { status: 200, headers: { "retry-after": "0" } });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"recovered":true}' } }],
+        usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 4, retryDelayMs: 1 });
+    const result = await client.complete({ model: "test-model", body: { messages: [] } });
+    expect(result.usage.totalTokens).toBe(10);
+    expect(calls).toBe(4);
+  });
+
+  test("MistralOcrClient retries HTTP 200 retryable error payloads (503/429) and succeeds", async () => {
+    let calls = 0;
+    globalThis.fetch = jest.fn(async () => {
+      calls += 1;
+      if (calls === 1) return new Response(JSON.stringify({ error: { code: 503, message: "Service unavailable" } }), { status: 200 });
+      if (calls === 2) return new Response(JSON.stringify({ error: { status: 429, message: "Too many requests" } }), { status: 200 });
+      return new Response(JSON.stringify({ pages: [{ markdown: "ocr ok" }] }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new MistralOcrClient({ apiKey: "test-key", retries: 3, retryDelayMs: 1 });
+    const result = await client.readImage(PNG_HEADER, "http200-retryable-error");
+    expect(result.markdown).toBe("ocr ok");
+    expect(calls).toBe(3);
+  });
+
+  test("provider clients fail immediately without retrying on HTTP 200 permanent 4xx error payloads", async () => {
+    const permanentPayloads: readonly Record<string, unknown>[] = [
+      { error: { code: 400, message: "Invalid request" } },
+      { error: { code: 401, message: "Unauthorized" } },
+      { error: { code: 403, message: "Forbidden" } },
+      { error: { code: 404, message: "Model not found" } },
+      { error: { type: "invalid_request_error", message: "The timeout parameter must be positive" } },
+    ];
+
+    for (const payload of permanentPayloads) {
+      const openaiFetch = jest.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+      globalThis.fetch = openaiFetch as typeof fetch;
+      const openai = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", retries: 3, retryDelayMs: 1 });
+      await expect(openai.complete({ model: "test-model", body: { messages: [] } }))
+        .rejects.toThrow(/error payload/);
+      expect(openaiFetch).toHaveBeenCalledTimes(1);
+
+      const mistralFetch = jest.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+      globalThis.fetch = mistralFetch as typeof fetch;
+      const mistral = new MistralOcrClient({ apiKey: "test-key", retries: 3, retryDelayMs: 1 });
+      await expect(mistral.readImage(PNG_HEADER, "perm-error"))
+        .rejects.toThrow(/error payload/);
+      expect(mistralFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test("OpenAiCompatibleCompletionClient forwards maxCompletionTokens into serialized body and default cache key without mutating input", async () => {
+    const temp = await mkdtemp(join(tmpdir(), "congressional-openai-max-tokens-"));
+    try {
+      const cache = new LocalCache(temp);
+      const sentBodies: Record<string, unknown>[] = [];
+      globalThis.fetch = jest.fn(async (_url, init) => {
+        sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "{}" } }],
+          usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+        }), { status: 200 });
+      }) as typeof fetch;
+
+      const client = new OpenAiCompatibleCompletionClient({ apiKey: "test-key", cache, retries: 0 });
+      const originalBody: Record<string, unknown> = {
+        model: "test-model",
+        temperature: 0,
+        messages: [{ role: "user", content: "hi" }],
+      };
+
+      await client.complete({
+        model: "test-model",
+        body: originalBody,
+        maxCompletionTokens: 4096,
+      });
+
+      expect(originalBody).not.toHaveProperty("max_completion_tokens");
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0]).toEqual({
+        model: "test-model",
+        temperature: 0,
+        messages: [{ role: "user", content: "hi" }],
+        max_completion_tokens: 4096,
+      });
+
+      // Different maxCompletionTokens must not collide with the cached 4096 entry when idempotencyKey is omitted.
+      await client.complete({
+        model: "test-model",
+        body: originalBody,
+        maxCompletionTokens: 8192,
+      });
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1]).toMatchObject({ max_completion_tokens: 8192 });
+
+      // Omitting maxCompletionTokens leaves the body without max_completion_tokens.
+      await client.complete({
+        model: "test-model",
+        body: originalBody,
+      });
+      expect(sentBodies).toHaveLength(3);
+      expect(sentBodies[2]).not.toHaveProperty("max_completion_tokens");
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
   });
 });

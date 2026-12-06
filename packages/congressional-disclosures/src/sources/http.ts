@@ -1,12 +1,14 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+const FALLBACK_PACKAGE_VERSION = "2.2.6";
+
 function packageVersion(): string {
   try {
     const raw = JSON.parse(readFileSync(join(__dirname, "..", "..", "package.json"), "utf8")) as { version?: unknown };
-    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : "2.2.5";
+    return typeof raw.version === "string" && raw.version.trim() ? raw.version.trim() : FALLBACK_PACKAGE_VERSION;
   } catch {
-    return "2.2.5";
+    return FALLBACK_PACKAGE_VERSION;
   }
 }
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import { LocalCache } from "./runtime/cache";
@@ -10,7 +11,7 @@ import {
   type DatasetDownloadPlan,
   type DatasetSqlitePlan,
 } from "./dataset";
-import { isHelpRequest } from "./cliArgs";
+import { isHelpRequest, numberFlag, parseCliArgs, textFlag } from "./cliArgs";
 import { collectDoctorChecks } from "./doctor";
 import { MistralOcrClient } from "./providers/mistralOcr";
 import { OpenAiCompatibleCompletionClient } from "./providers/openaiCompatible";
@@ -19,39 +20,18 @@ import { MemberResolver } from "./identity/resolve";
 import { SQLitePoliticalRepository } from "./storage/sqlite";
 import { auditPoliticalRepository, syncPoliticalDisclosures } from "./sync";
 
-type FlagValue = string | true;
-
-function parseArgs(args: readonly string[]): { command: string; flags: Map<string, FlagValue> } {
-  const [command = "help", ...rest] = args;
-  const flags = new Map<string, FlagValue>();
-  for (let index = 0; index < rest.length; index += 1) {
-    const token = rest[index];
-    if (!token?.startsWith("--")) throw new Error(`Unexpected argument: ${token}`);
-    const name = token.slice(2);
-    const next = rest[index + 1];
-    if (next && !next.startsWith("--")) { flags.set(name, next); index += 1; }
-    else flags.set(name, true);
-  }
-  return { command, flags };
+export interface CliIo {
+  stdout: (chunk: string) => void;
+  stderr: (chunk: string) => void;
 }
 
-function textFlag(flags: Map<string, FlagValue>, name: string, fallback?: string): string | undefined {
-  const value = flags.get(name);
-  if (value === undefined) return fallback;
-  if (value === true) throw new Error(`--${name} requires a value`);
-  return value;
-}
+const DEFAULT_IO: CliIo = {
+  stdout: (chunk) => { process.stdout.write(chunk); },
+  stderr: (chunk) => { process.stderr.write(chunk); },
+};
 
-function numberFlag(flags: Map<string, FlagValue>, name: string, fallback?: number): number | undefined {
-  const value = textFlag(flags, name, fallback === undefined ? undefined : String(fallback));
-  if (value === undefined) return undefined;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`--${name} must be a non-negative integer`);
-  return parsed;
-}
-
-function help(): void {
-  process.stdout.write(`congressional-disclosures
+function help(io: CliIo): void {
+  io.stdout(`congressional-disclosures
 
 Commands:
   doctor                         Check local runtime and provider configuration
@@ -86,9 +66,9 @@ Environment:
 `);
 }
 
-async function doctor(): Promise<number> {
+async function doctor(io: CliIo): Promise<number> {
   const checks = await collectDoctorChecks();
-  process.stdout.write(`${JSON.stringify(checks, null, 2)}\n`);
+  io.stdout(`${JSON.stringify(checks, null, 2)}\n`);
   return checks.pdftotext && checks.pdftocairo && checks.pdftoppm && checks.tesseract ? 0 : 1;
 }
 
@@ -100,29 +80,49 @@ function megabytes(bytes: number): string {
   return (bytes / 1_000_000).toFixed(2);
 }
 
-function printDownloadPlan(plan: DatasetDownloadPlan): void {
-  process.stderr.write(
+function printDownloadPlan(plan: DatasetDownloadPlan, io: CliIo): void {
+  io.stderr(
     `Disk check: ${gigabytes(plan.requiredBytes)} GB (${megabytes(plan.requiredBytes)} MB) required ` +
     `for ${plan.files} files; ${gigabytes(plan.availableBytes)} GB free at ${plan.destination}.\n`,
   );
 }
 
-function printSqlitePlan(plan: DatasetSqlitePlan): void {
-  process.stderr.write(
+function printSqlitePlan(plan: DatasetSqlitePlan, io: CliIo): void {
+  io.stderr(
     `SQLite disk check: up to ${gigabytes(plan.estimatedBytes)} GB (${megabytes(plan.estimatedBytes)} MB) ` +
     `estimated; ${gigabytes(plan.availableBytes)} GB free at ${plan.database}.\n`,
   );
 }
 
-async function main(): Promise<number> {
-  const args = process.argv.slice(2);
+function errorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : undefined;
+}
+
+async function assertExistingDatabaseFile(dbPath: string): Promise<void> {
+  let info;
+  try {
+    info = await stat(dbPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      throw new Error(`Database file not found: ${dbPath}`);
+    }
+    throw error;
+  }
+  if (!info.isFile()) {
+    throw new Error(`Database path is not a file: ${dbPath}`);
+  }
+}
+
+async function dispatchCli(args: readonly string[], io: CliIo): Promise<number> {
   if (isHelpRequest(args)) {
-    help();
+    help(io);
     return 0;
   }
-  const { command, flags } = parseArgs(args);
-  if (flags.has("help")) { help(); return 0; }
-  if (command === "doctor") return doctor();
+  const { command, flags } = parseCliArgs(args);
+  if (flags.has("help")) { help(io); return 0; }
+  if (command === "doctor") return doctor(io);
   if (command === "download") {
     const year = numberFlag(flags, "year");
     const table = textFlag(flags, "table");
@@ -143,7 +143,7 @@ async function main(): Promise<number> {
       ...(sqlitePath ? {
         onSnapshot: async (snapshot) => {
           const plan = await datasetSqlitePlan(sqlitePath, snapshot);
-          printSqlitePlan(plan);
+          printSqlitePlan(plan, io);
           if (!plan.enoughSpace) {
             throw new Error(
               `Insufficient disk space for SQLite: ${gigabytes(plan.estimatedBytes)} GB estimated, ` +
@@ -152,16 +152,16 @@ async function main(): Promise<number> {
           }
         },
       } : {}),
-      onPlan: printDownloadPlan,
-      onProgress: (message) => process.stderr.write(`${message}\n`),
+      onPlan: (plan) => printDownloadPlan(plan, io),
+      onProgress: (message) => io.stderr(`${message}\n`),
     });
     const sqlite = sqliteFlag === undefined ? undefined : await materializeCongressionalDatasetSqlite({
       datasetDirectory: destination,
       databasePath: sqlitePath ?? resolve(destination, "congressional-disclosures.sqlite"),
       snapshot: result.snapshot,
-      onProgress: (message) => process.stderr.write(`${message}\n`),
+      onProgress: (message) => io.stderr(`${message}\n`),
     });
-    process.stdout.write(`${JSON.stringify({
+    io.stdout(`${JSON.stringify({
       dataset: result.dataset,
       destination: result.destination,
       generatedAt: result.generatedAt,
@@ -174,40 +174,51 @@ async function main(): Promise<number> {
   }
 
   const dbPath = resolve(textFlag(flags, "db", "./congressional-disclosures.sqlite") ?? "./congressional-disclosures.sqlite");
+  if (command === "status" || command === "audit") {
+    await assertExistingDatabaseFile(dbPath);
+    const repository = new SQLitePoliticalRepository(dbPath);
+    try {
+      if (command === "status") {
+        const counts = await repository.counts();
+        io.stdout(`${JSON.stringify({
+          database: dbPath,
+          ...counts,
+        }, null, 2)}\n`);
+        return 0;
+      }
+      const report = await auditPoliticalRepository(repository);
+      io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+      return report.passed ? 0 : 1;
+    } finally {
+      await repository.close();
+    }
+  }
+
+  const currentYear = new Date().getUTCFullYear();
+  const sinceYear = numberFlag(flags, "since", currentYear);
+  const year = numberFlag(flags, "year");
+  if (sinceYear === undefined) throw new Error("--since is required");
+  const chamber = textFlag(flags, "chamber", "both");
+  const senateFirefoxPath = textFlag(flags, "firefox-path");
+  if (chamber !== "house" && chamber !== "senate" && chamber !== "both") throw new Error("--chamber must be house, senate, or both");
+  const cacheRoot = resolve(textFlag(flags, "cache-dir", "./.congressional-disclosures") ?? "./.congressional-disclosures");
+  const legislatorsCommit = textFlag(flags, "legislators-commit");
+  const ocrModel = textFlag(flags, "ocr-model");
+  const maxFilings = numberFlag(flags, "max-filings");
+  const model = textFlag(flags, "model", process.env.CONGRESSIONAL_DISCLOSURES_MODEL ?? "google/gemini-3.1-flash-lite")
+    ?? "google/gemini-3.1-flash-lite";
+  const acceptSenateTerms = flags.has("accept-senate-terms");
+  const dryRun = flags.has("dry-run");
+
   const repository = new SQLitePoliticalRepository(dbPath);
   try {
-    if (command === "status") {
-      const counts = await repository.counts();
-      process.stdout.write(`${JSON.stringify({
-        database: dbPath,
-        ...counts,
-      }, null, 2)}\n`);
-      return 0;
-    }
-    if (command === "audit") {
-      const report = await auditPoliticalRepository(repository);
-      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-      return report.passed ? 0 : 1;
-    }
-    if (command !== "sync") { help(); throw new Error(`Unknown command: ${command}`); }
-
-    const currentYear = new Date().getUTCFullYear();
-    const sinceYear = numberFlag(flags, "since", currentYear);
-    const year = numberFlag(flags, "year");
-    if (sinceYear === undefined) throw new Error("--since is required");
-    const chamber = textFlag(flags, "chamber", "both");
-    const senateFirefoxPath = textFlag(flags, "firefox-path");
-    if (chamber !== "house" && chamber !== "senate" && chamber !== "both") throw new Error("--chamber must be house, senate, or both");
-    const cacheRoot = resolve(textFlag(flags, "cache-dir", "./.congressional-disclosures") ?? "./.congressional-disclosures");
     const cache = new LocalCache(cacheRoot);
-    const legislatorsCommit = textFlag(flags, "legislators-commit");
     const legislators = await loadLegislators({
       cacheDir: resolve(cacheRoot, "legislators"),
       ...(legislatorsCommit ? { commit: legislatorsCommit } : {}),
     });
-    process.stderr.write(`[identity] congress-legislators ${legislators.commit} (${legislators.legislators.length} people)\n`);
+    io.stderr(`[identity] congress-legislators ${legislators.commit} (${legislators.legislators.length} people)\n`);
     const resolver = new MemberResolver(legislators);
-    const ocrModel = textFlag(flags, "ocr-model");
     const openRouterKey = process.env.OPENROUTER_API_KEY;
     const mistralKey = process.env.MISTRAL_API_KEY;
     const completion = openRouterKey ? new OpenAiCompatibleCompletionClient({
@@ -218,28 +229,35 @@ async function main(): Promise<number> {
       apiKey: mistralKey, cache,
       ...(ocrModel ? { model: ocrModel } : {}),
     }) : undefined;
-    const maxFilings = numberFlag(flags, "max-filings");
-    const model = textFlag(flags, "model", process.env.CONGRESSIONAL_DISCLOSURES_MODEL ?? "google/gemini-3.1-flash-lite")
-      ?? "google/gemini-3.1-flash-lite";
     const summary = await syncPoliticalDisclosures({
       repository, resolver, cache, sinceYear, chamber, model,
       ...(year !== undefined ? { year } : {}),
       ...(completion ? { completion } : {}),
       ...(ocr ? { ocr } : {}),
       ...(maxFilings !== undefined ? { maxFilings } : {}),
-      acceptSenateTerms: flags.has("accept-senate-terms"),
+      acceptSenateTerms,
       ...(senateFirefoxPath ? { senateFirefoxPath } : {}),
-      dryRun: flags.has("dry-run"),
-      onProgress: (progress) => process.stderr.write(`[${progress.chamber}] ${progress.docId ? `${progress.docId} ` : ""}${progress.message}\n`),
+      dryRun,
+      onProgress: (progress) => io.stderr(`[${progress.chamber}] ${progress.docId ? `${progress.docId} ` : ""}${progress.message}\n`),
     });
-    process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    io.stdout(`${JSON.stringify(summary, null, 2)}\n`);
     return summary.audit?.passed === false ? 1 : 0;
   } finally {
     await repository.close();
   }
 }
 
-main().then((code) => { process.exitCode = code; }).catch((error: unknown) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
-});
+export async function runCli(args: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
+  try {
+    return await dispatchCli(args, io);
+  } catch (error: unknown) {
+    io.stderr(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}
+
+if (require.main === module) {
+  void runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}
